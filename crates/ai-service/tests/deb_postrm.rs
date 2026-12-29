@@ -41,7 +41,22 @@ fn temp_dir(tag: &str) -> PathBuf {
 /// again with standard output as its pipe, and reads each line there as a
 /// command.
 fn purge_with(tag: &str, package: &str, other_status: &str, folder: bool) -> (PathBuf, String, String) {
+    purge_install(tag, package, other_status, folder, false)
+}
+
+fn purge_install(
+    tag: &str,
+    package: &str,
+    other_status: &str,
+    folder: bool,
+    archive: bool,
+) -> (PathBuf, String, String) {
     let dir = temp_dir(tag);
+    if archive {
+        let bin = dir.join("root/opt/6529-ai/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("6529-ai"), "archive program").unwrap();
+    }
     let root = dir.join("root");
     for d in SHARED {
         std::fs::create_dir_all(root.join(d)).unwrap();
@@ -110,6 +125,14 @@ fn purging_the_replaced_cuda_package_keeps_what_the_cpu_package_uses() {
 fn a_half_configured_other_package_still_counts_as_installed() {
     let (dir, _, _) = purge("half", "6529-ai", "install ok half-configured");
     assert_eq!(kept(&dir), [true; 4]);
+}
+
+#[test]
+fn purging_after_switch_to_archive_keeps_shared_data() {
+    let (dir, calls, err) = purge_install("archive", "6529-ai", "", false, true);
+    assert_eq!(kept(&dir), [true; 4]);
+    assert!(!calls.contains("userdel") && !calls.contains("groupdel"), "{calls}");
+    assert!(err.contains("archive"), "{err}");
 }
 
 #[test]

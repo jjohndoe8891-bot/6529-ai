@@ -39,6 +39,9 @@ if [ "$1" = purge ]; then
   esac
   if [ "$shared" = yes ]; then
     echo "6529 AI: $other is installed and uses the config, the data folder and the user ai6529, so the purge keeps them." >&2
+  elif [ -f "$DPKG_ROOT/opt/6529-ai/bin/6529-ai" ]; then
+    # dpkg removed its binary before purge. An archive can replace it.
+    echo "6529 AI: found the archive program, so the purge keeps the shared folders and the user ai6529." >&2
   else
     # /opt/6529-ai/vllm is the environment vllm-install.sh made, which
     # dpkg doesn't know.
