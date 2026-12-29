@@ -249,6 +249,9 @@ impl Backend for TarBackend {
     fn exec<'a>(&'a self, id: &'a SessionId, req: &'a ExecRequest) -> BoxFuture<'a, Result<ExecOutput, HostError>> {
         Box::pin(async move {
             self.call(format!("exec {id} {}", req.argv.join(" ")));
+            if req.argv == ["hold"] {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
             if let [cmd, name, text] = req.argv.as_slice() {
                 if cmd == "write" {
                     std::fs::write(self.workspace(id).join(name), text)?;
@@ -363,6 +366,56 @@ fn create(id: &str) -> Value {
         "limits": {"cpu_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 134217728, "pids": 64},
         "policy": {"allow": ["example.com"]},
     })
+}
+
+async fn pressure(busy: bool) {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    let dir = temp_dir(if busy { "busy" } else { "quiet" });
+    let h = host(&dir, None).await;
+    let start = |id: &str| {
+        let mut body = create(id);
+        body["sleep"] = json!({});
+        h.env.post("/ai/v1/vm/sessions", body)
+    };
+    assert_eq!(start("a").await.0, 201);
+    let exec = async {
+        if busy {
+            assert_eq!(h.env.post("/ai/v1/vm/sessions/a/exec", json!({"argv":["hold"]})).await.0, 200);
+        }
+    };
+    let check = async {
+        if busy {
+            timeout(Duration::from_secs(2), async {
+                while !h.backend.calls().iter().any(|c| c == "exec a hold") {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(start("b").await.0, 201);
+        let host = h.offers.host().unwrap();
+        let actions = host.sleep_actions(None, Some("low"), 1).await;
+        let [ai_api::offers::SleepAction::Sleep(id, _)] = actions.as_slice() else { panic!("{actions:?}") };
+        let waited = timeout(Duration::from_millis(500), host.sleep(id, None, None)).await;
+        assert!(waited.is_ok(), "watcher waited on {id}");
+        assert!(waited.unwrap().is_ok());
+        assert_eq!(id.as_str(), if busy { "b" } else { "a" });
+    };
+    tokio::join!(exec, check);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn sess_d_busy() {
+    pressure(true).await;
+}
+
+#[tokio::test]
+async fn sess_d_control() {
+    pressure(false).await;
 }
 
 /// What a resume sends: the suspended session's spec, and its checkpoint.
