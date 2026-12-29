@@ -1864,6 +1864,44 @@ fn a_deferred_probation_failure_is_checked_again_after_the_deadline() {
     }
 }
 
+fn rollback_status(reinstall: bool) {
+    let f = Fake::enforcing(if reinstall { "reinstalled-back" } else { "control-back" });
+    let v = "0.1.0-rc.12.2";
+    f.offer(10, v, b"rc32", &SECRET);
+    f.healthy.borrow_mut().retain(|x| x != v);
+    assert!(matches!(run(&f).unwrap(), Ran::Result(Outcome::RolledBack, _)));
+    if reinstall {
+        f.set_installed("0.1.0-rc.12");
+    }
+    f.update_now();
+    assert!(matches!(run(&f).unwrap(),Ran::Waiting(w) if w.contains("went back from")));
+    assert_eq!(f.installs.get(), 1);
+    let shown = || {
+        serde_json::from_slice::<UpdaterStatus>(&std::fs::read(f.dir.join("shown/status.json")).unwrap())
+            .unwrap()
+            .refused
+            .unwrap()
+    };
+    assert_eq!(shown().outcome, Outcome::RolledBack);
+    assert_eq!(shown().version, v);
+    std::fs::remove_file(f.data.join("update/ready.json")).unwrap();
+    run(&f).unwrap();
+    assert_eq!(shown().outcome, Outcome::RolledBack);
+    if reinstall {
+        f.offer(11, v, b"fixed", &SECRET);
+        run(&f).unwrap();
+        assert_eq!(shown().outcome, Outcome::Reinstalled);
+    }
+}
+#[test]
+fn c6_control() {
+    rollback_status(false);
+}
+#[test]
+fn c6_reinstall() {
+    rollback_status(true);
+}
+
 #[test]
 fn installs_by_hand_are_noticed() {
     let f = Fake::new("byhand");

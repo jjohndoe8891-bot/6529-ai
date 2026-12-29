@@ -464,7 +464,7 @@ pub fn run(sys: &dyn Sys) -> Result<Ran, String> {
         st.last_boot = boot;
     }
     status.list_sequence = st.floor;
-    if st.recovering.is_none() {
+    if st.recovering.is_none() && status.refused.is_none() {
         status.refused = st.refused.last().cloned();
     }
     // The phase the run ends in; the ones it passed through, such as a way
@@ -685,6 +685,12 @@ fn step(sys: &dyn Sys, st: &mut State, status: &mut UpdaterStatus, now: u64, boo
     let Some(file) = latest.file(&name).cloned() else {
         return Ok(Ran::Waiting(words::no_file(&latest.version)));
     };
+    // A reinstall must not hide a refusal that even Update now cannot
+    // override. The service needs this before it downloads the file.
+    let refusal = is_refused(st, &latest.version, &file.sha256);
+    if let Some(outcome @ (Outcome::Failed | Outcome::RolledBack)) = refusal {
+        status.refused = Some(Refused { version: latest.version.clone(), sha256: Some(file.sha256.clone()), outcome });
+    }
     // What the service downloaded, as a pointer.
     let Some(ready) = read_ready(sys).filter(|r| r.version == latest.version) else {
         return Ok(Ran::Waiting(format!("the service hasn't downloaded {} yet", latest.version)));
@@ -694,7 +700,7 @@ fn step(sys: &dyn Sys, st: &mut State, status: &mut UpdaterStatus, now: u64, boo
     }
     // Update now asked within the last hour.
     let now_asked = asked_now(&ready, now);
-    if let Some(o) = is_refused(st, &latest.version, &file.sha256) {
+    if let Some(o) = refusal {
         let by_hand = matches!(o, Outcome::ByHand | Outcome::Reinstalled);
         if !(by_hand && now_asked) {
             return Ok(Ran::Waiting(words::refused(o, &latest.version)));
