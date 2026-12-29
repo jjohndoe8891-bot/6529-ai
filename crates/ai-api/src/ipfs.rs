@@ -541,14 +541,22 @@ async fn unpin(req: Request<Incoming>, ctx: &Ctx) -> Reply {
     let ipfs = running(ctx)?;
     let b: UnpinBody = body(req, "unpin request").await?;
     let cid = cid::Cid::from_str(b.cid.trim()).map_err(|e| bad_request(format!("{} is not a CID: {e}", b.cid)))?;
-    if let Some(name) = b.requested_by.strip_prefix("model ") {
-        return Err(bad_request(format!(
-            "{cid} is pinned for the registry model {name}; take the model out of IPFS with POST \
-             /ai/v1/ipfs/models/{name} {{\"shared\": false}}, so its files don't come back"
-        )));
+    if let (Some(name), Some(registry)) = (b.requested_by.strip_prefix("model "), ctx.state.offers.registry()) {
+        // Requester labels are free text; only a known model has a share switch.
+        let index =
+            registry.index(Some(&ipfs)).await.map_err(|e| error(StatusCode::BAD_GATEWAY, "registry_unavailable", e))?;
+        if index.get(name).is_some() || registry.is_adding(name) {
+            return Err(bad_request(format!(
+                "{cid} is pinned for the registry model {name}; take the model out of IPFS with POST \
+                 /ai/v1/ipfs/models/{name} {{\"shared\": false}}, so its files don't come back"
+            )));
+        }
     }
+    let key = (cid, b.requested_by.clone());
+    let retries = &ctx.state.offers.retry_gc;
     match ipfs.pinner.unpin(&cid, &b.requested_by).await.map_err(pin_error)? {
         Some(_) => log::info!("unpinned {cid} for {}, as the owner asked", b.requested_by),
+        None if retries.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) => (),
         None => {
             return Err(error(
                 StatusCode::NOT_FOUND,
@@ -557,7 +565,11 @@ async fn unpin(req: Request<Incoming>, ctx: &Ctx) -> Reply {
             ))
         }
     }
-    collect_garbage(ctx, &ipfs).await?;
+    if let Err(e) = collect_garbage(ctx, &ipfs).await {
+        retries.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        return Err(e);
+    }
+    retries.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     Ok(json(StatusCode::OK, &view(ctx).await))
 }
 

@@ -85,6 +85,8 @@ pub trait OfferSwitch: Send + Sync {
 pub struct Offers {
     states: Mutex<BTreeMap<Offer, OfferState>>,
     ipfs: RwLock<Option<Arc<IpfsOffer>>>,
+    /// Allow a repeated Remove after unpin succeeded but collection failed.
+    pub(crate) retry_gc: Mutex<std::collections::HashSet<(cid::Cid, String)>>,
     egress: RwLock<Option<Arc<EgressOffer>>>,
     host: RwLock<Option<Arc<HostOffer>>>,
     guard: RwLock<Option<watch::Receiver<GuardStatus>>>,
