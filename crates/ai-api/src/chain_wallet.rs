@@ -363,7 +363,7 @@ pub(crate) async fn send_one(
     let signed = prepared.signed(&account, &sig).map_err(refuse)?;
     // An opening is noted before it goes out: a submit whose answer is lost
     // may still have reached the chain, and the book follows it by its txId.
-    d.note_body(op, &prepared.tx.body, &account, &prepared.tx_id, false);
+    d.note_body(op, &prepared.tx, &account, &prepared.tx_id, false);
     let id = match d.api().submit(&signed).await {
         Ok(id) => id,
         Err(e) => {
@@ -378,7 +378,7 @@ pub(crate) async fn send_one(
     }
     log::info!("chain wallet: sent {op} for {account}, txId {}", hx(&id));
     d.wallet.forget_view();
-    d.note_body(op, &prepared.tx.body, &account, &id, true);
+    d.note_body(op, &prepared.tx, &account, &id, true);
     Ok(Sent { op, tx_id: id, max_fee: prepared.tx.header.max_fee })
 }
 

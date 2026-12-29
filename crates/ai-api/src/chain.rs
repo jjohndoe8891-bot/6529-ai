@@ -1379,23 +1379,20 @@ pub(crate) async fn submit(req: Request<Incoming>, ctx: &Ctx) -> Reply {
     let b: SubmitBody = serde_json::from_slice(&raw).map_err(|e| bad_request(format!("bad submit request: {e}")))?;
     let id = hex::decode_fixed::<32>(&b.tx_id).map_err(|e| bad_request(format!("txId: {e}")))?;
     let sig = ai_keys::grant::parse_signature(&b.signature).map_err(|e| bad_request(e.msg().to_string()))?;
-    let (signed, op, account) = {
+    let (signed, op, account, tx) = {
         let drafts = lock(&d.drafts);
         let p = drafts
             .iter()
             .find(|p| p.prepared.tx_id == id)
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "no_draft", "no draft here has that txId; draft it again"))?;
-        (p.prepared.signed(&p.account, &sig).map_err(bad_request)?, p.op, p.account)
+        (p.prepared.signed(&p.account, &sig).map_err(bad_request)?, p.op, p.account, p.prepared.tx.clone())
     };
     // An opening an outside wallet signed is followed as the wallet's own:
     // noted before it goes out.
-    let body = lock(&d.drafts).iter().find(|p| p.prepared.tx_id == id).map(|p| p.prepared.tx.body.clone());
-    if let Some(b) = &body {
-        if matches!(b, Body::ChannelOpen { .. }) {
-            open_still_fresh(b, d.chain_now_fresh().await.map_err(unreachable)?).map_err(refuse)?;
-        }
-        d.note_body(op, b, &account, &id, false);
+    if matches!(tx.body, Body::ChannelOpen { .. }) {
+        open_still_fresh(&tx.body, d.chain_now_fresh().await.map_err(unreachable)?).map_err(refuse)?;
     }
+    d.note_body(op, &tx, &account, &id, false);
     let sent = match d.api().submit(&signed).await {
         Ok(s) => s,
         Err(e) => {
@@ -1408,9 +1405,7 @@ pub(crate) async fn submit(req: Request<Incoming>, ctx: &Ctx) -> Reply {
     if sent != id {
         return Err(refuse("the node took the transaction under another txId"));
     }
-    if let Some(b) = &body {
-        d.note_body(op, b, &account, &id, true);
-    }
+    d.note_body(op, &tx, &account, &id, true);
     lock(&d.drafts).retain(|p| p.prepared.tx_id != id);
     log::info!("chain: sent {op} for {account}, txId {}", hx(&id));
     Ok(json(StatusCode::OK, &json!({ "op": op, "txId": hx(&id) })))
