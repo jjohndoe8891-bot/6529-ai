@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use ai_chain::api::{ApiError, TxState};
+use ai_chain::api::TxState;
 use ai_chain::records::{self, Channel};
 use ai_chain::register;
 use ai_keys::{hex, Address, B32};
@@ -138,9 +138,6 @@ pub(crate) struct Paying {
     pub close: Option<CloseFile>,
     #[serde(default)]
     pub close_tx: Option<String>,
-    /// Header deadline of the opening or close, not the channel's end.
-    #[serde(default)]
-    pub tx_expires_at: Option<u64>,
 }
 
 /// A voucher as the file keeps it.
@@ -327,17 +324,17 @@ impl ChainDesk {
     /// Notes a channel transaction of this computer's wallet: an opening
     /// before it is sent (`sent` false), a claim or close once the node took
     /// it.
-    pub(crate) fn note_body(&self, op: &str, tx: &ai_chain::tx::Tx, payer: &Address, tx_id: &B32, sent: bool) {
-        match &tx.body {
+    pub(crate) fn note_body(&self, op: &str, body: &ai_chain::tx::Body, payer: &Address, tx_id: &B32, sent: bool) {
+        match body {
             ai_chain::tx::Body::ChannelOpen { provider, amount, expires_at, .. } if !sent => {
                 let to = Address(provider[12..].try_into().unwrap_or([0; 20]));
-                self.note_open(tx_id, payer, &to, *amount, *expires_at, tx.header.expires_at);
+                self.note_open(tx_id, payer, &to, *amount, *expires_at);
             }
             ai_chain::tx::Body::ChannelClaim { channel_id, .. }
             | ai_chain::tx::Body::ChannelCloseCoop { channel_id, .. }
                 if sent =>
             {
-                self.note_sent(op, channel_id, tx_id, tx.header.expires_at)
+                self.note_sent(op, channel_id, tx_id)
             }
             _ => {}
         }
@@ -355,15 +352,7 @@ impl ChainDesk {
     }
 
     /// Notes a CHANNEL_OPEN this computer's wallet sent.
-    fn note_open(
-        &self,
-        tx_id: &B32,
-        payer: &Address,
-        provider: &Address,
-        amount: u128,
-        expires_at: u64,
-        deadline: u64,
-    ) {
+    pub(crate) fn note_open(&self, tx_id: &B32, payer: &Address, provider: &Address, amount: u128, expires_at: u64) {
         let id = records::channel_id(tx_id);
         self.channels.change(|s| {
             if s.paying.iter().any(|p| p.open_tx == h32(tx_id)) {
@@ -383,21 +372,18 @@ impl ChainDesk {
                 progress: ProgressFile::default(),
                 close: None,
                 close_tx: None,
-                tx_expires_at: Some(deadline),
             })
         });
     }
 
     /// Notes a CHANNEL_CLOSE_COOP or CHANNEL_CLAIM this computer sent.
-    fn note_sent(&self, op: &str, channel: &B32, tx_id: &B32, deadline: u64) {
+    pub(crate) fn note_sent(&self, op: &str, channel: &B32, tx_id: &B32) {
         let id = h32(channel);
         self.channels.change(|s| match op {
             "CHANNEL_CLOSE_COOP" => {
                 if let Some(p) = s.paying.iter_mut().find(|p| p.channel_id == id) {
                     p.state = "closing".into();
                     p.close_tx = Some(h32(tx_id));
-                    p.problem = None;
-                    p.tx_expires_at = Some(deadline);
                 }
             }
             "CHANNEL_CLAIM" => {
@@ -457,33 +443,15 @@ impl ChainDesk {
             };
             let id = p32(&p.channel_id);
             let same = |c: &Paying| c.state == p.state && c.close_tx == p.close_tx;
-            let mut expired_close = false;
             if state != "open" {
                 let done = match api.tx(&tx).await {
                     Ok(TxState::InBlock { code: 0, .. } | TxState::Final { code: 0, .. }) => Ok(true),
-                    Ok(TxState::Final { code, name, .. } | TxState::Failed { code, name, .. }) => {
-                        Err(format!("{name} ({code:#06x})"))
-                    }
-                    // No outcome in the answer: pooled, unknown to this node,
-                    // in a block that can still be replaced, or in one whose
-                    // result a rebuilt node no longer has (a shape error).
-                    // The finalized channel record decides.
-                    Ok(TxState::Pending | TxState::InBlock { .. }) | Err(ApiError::Shape(_)) => {
-                        let Ok((read, value)) = api.state(&records::channel_key(&id)).await else { continue };
-                        // Past this no later block can take the transaction.
-                        // Old books lack it; the channel's end is far later.
-                        let late = read.time_ms >= p.tx_expires_at.unwrap_or(p.expires_at);
-                        match (state == "opening", value.is_some()) {
-                            (true, true) | (false, false) => Ok(true),
-                            (true, false) if late => Err("opening expired without a live channel".to_string()),
-                            (false, true) if late => {
-                                // The head is read below before payments resume.
-                                expired_close = true;
-                                Ok(true)
-                            }
-                            _ => Ok(false),
-                        }
-                    }
+                    Ok(TxState::Pending) => Ok(false),
+                    Ok(
+                        TxState::InBlock { code, name, .. }
+                        | TxState::Final { code, name, .. }
+                        | TxState::Failed { code, name, .. },
+                    ) => Err(format!("{name} ({code:#06x})")),
                     Err(_) => Ok(false),
                 };
                 match done {
@@ -508,12 +476,8 @@ impl ChainDesk {
                 let Some(c) = s.paying.iter_mut().find(|c| c.channel_id == p.channel_id && same(c)) else { return };
                 match rec {
                     Ok(Some(r)) => {
-                        if state == "opening" || expired_close {
+                        if state == "opening" {
                             c.state = "open".into();
-                            if expired_close {
-                                c.problem = Some("the close didn't go through; the channel is still open".into());
-                                c.close_tx = None;
-                            }
                         }
                         c.deposited = r.deposited.to_string();
                         c.paid = r.paid.to_string();
@@ -1137,7 +1101,6 @@ mod tests {
                 progress: ProgressFile::default(),
                 close: None,
                 close_tx: None,
-                tx_expires_at: None,
             })
         });
         let Some(PayKey::Ed25519(key)) = buyer.pay_key() else { panic!("the buyer's pay key") };
@@ -1247,7 +1210,6 @@ mod tests {
                 progress: ProgressFile::default(),
                 close: None,
                 close_tx: None,
-                tx_expires_at: None,
             })
         });
         let again = ChannelBook::open(Some(&dir));
@@ -1286,7 +1248,6 @@ mod tests {
             progress: ProgressFile::default(),
             close: None,
             close_tx: None,
-            tx_expires_at: None,
         };
         // The champion's channel comes first, so a request with no payer
         // would take it if nothing kept it apart.

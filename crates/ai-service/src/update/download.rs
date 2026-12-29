@@ -113,12 +113,6 @@ impl Updates {
             };
             match mine {
                 Dl::Downloading { version, .. } if *version == t.version => return,
-                Dl::Downloading { .. } => {
-                    // Both workers would own the same part directory. Let the
-                    // old one leave it before the next round starts another.
-                    st.stop_gen += 1;
-                    return;
-                }
                 // Automatic rounds skip a finished file. Update now
                 // checks its contents again and can repair it.
                 Dl::Ready { version }
@@ -146,12 +140,7 @@ impl Updates {
         let me = self.clone();
         tokio::spawn(async move {
             let outcome = me.download(&t, p, gen).await;
-            if me.lock().stop_gen != gen {
-                me.set_slot(p, Dl::Idle);
-                me.wake.notify_one();
-            } else {
-                me.after(&t, p, outcome);
-            }
+            me.after(&t, p, outcome);
         });
     }
 
@@ -244,25 +233,6 @@ impl Updates {
             Ok(false) => self.set_slot(p, Dl::Idle),
             Err(why) => {
                 log::info!("update: the download of {} failed: {why}", t.name);
-                if p == Purpose::WayBack {
-                    let mut st = self.lock();
-                    let plan = store::WayBackPlan {
-                        version: t.version.clone(),
-                        sha256: t.sha256.clone(),
-                        // A second mismatch rules out this file until its digest changes.
-                        at: if why.contains("didn't match the list twice") {
-                            u64::MAX
-                        } else {
-                            now + 3600 + random_u64() % 3601
-                        },
-                    };
-                    if let Err(e) = store::write_json(&store::way_back_plan_path(&self.data), &plan) {
-                        log::info!("update: couldn't keep the way-back retry: {e}");
-                    }
-                    st.way_back_retry = Some(plan);
-                    st.way_back = Dl::Failed { version: t.version.clone(), why };
-                    return;
-                }
                 self.set_slot(p, Dl::Failed { version: t.version.clone(), why: why.clone() });
                 if p == Purpose::Update {
                     let mut st = self.lock();

@@ -531,9 +531,6 @@ impl ChainApi {
         let fee_paid = u128_of(&r["feePaid"], "tx.result.feePaid")?;
         Ok(match status {
             "final" => TxState::Final { height, code, name, detail, fee_paid },
-            // A replaced block can change the outcome. The node uses
-            // "failed" for both provisional and final execution errors.
-            "failed" if d["final"] == false => TxState::InBlock { height, code, name, detail, fee_paid },
             "failed" => TxState::Failed { height, code, name, detail, fee_paid },
             "in_block" => TxState::InBlock { height, code, name, detail, fee_paid },
             other => return Err(shape(format!("tx.status: {}", clean(other, 32)))),

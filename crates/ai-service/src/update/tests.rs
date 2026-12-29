@@ -246,7 +246,6 @@ fn updates(port: u16, dir: &std::path::Path, here: Here) -> Arc<Updates> {
         started_mono: Instant::now(),
         st: Mutex::new(State {
             held: None,
-            unsaved: false,
             checked: None,
             error: None,
             failures: 0,
@@ -255,7 +254,6 @@ fn updates(port: u16, dir: &std::path::Path, here: Here) -> Arc<Updates> {
             auto: None,
             dl: Dl::Idle,
             way_back: Dl::Idle,
-            way_back_retry: None,
             seen: SeenRecord::default(),
             notes: BTreeMap::new(),
             now_asked: None,

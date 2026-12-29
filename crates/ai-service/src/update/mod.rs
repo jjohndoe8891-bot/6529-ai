@@ -81,7 +81,6 @@ pub(crate) const WAY_BACK_SPREAD_SECS: u64 = if cfg!(feature = "test-feed") { 30
 /// The service's state of the release check.
 pub(crate) struct State {
     pub held: Option<Held>,
-    unsaved: bool,
     pub checked: Option<u64>,
     pub error: Option<String>,
     pub failures: u32,
@@ -90,7 +89,6 @@ pub(crate) struct State {
     pub auto: Option<AutoRecord>,
     pub dl: Dl,
     pub way_back: Dl,
-    way_back_retry: Option<store::WayBackPlan>,
     pub seen: SeenRecord,
     pub notes: BTreeMap<String, String>,
     /// Update now applies only to the file the person chose.
@@ -160,7 +158,6 @@ impl Updates {
             started_mono: Instant::now(),
             st: Mutex::new(State {
                 held: None,
-                unsaved: false,
                 checked: None,
                 error: None,
                 failures: 0,
@@ -169,7 +166,6 @@ impl Updates {
                 auto,
                 dl: Dl::Idle,
                 way_back: Dl::Idle,
-                way_back_retry: None,
                 seen,
                 notes: BTreeMap::new(),
                 now_asked: None,
@@ -373,18 +369,10 @@ impl Updates {
                 if held.feed != h.feed {
                     return Err("two different release lists have the same sequence".into());
                 }
-                // A re-signing must not replace the copy we first accepted.
-                if st.unsaved {
-                    store::write_atomic(&store::envelope_path(&self.data), &h.envelope())
-                        .map_err(|e| format!("the newest release list still couldn't be saved ({e})"))?;
-                    st.unsaved = false;
-                }
                 return Ok(());
             }
         }
-        let saved = store::write_atomic(&store::envelope_path(&self.data), &held.envelope());
-        st.unsaved = saved.is_err();
-        if let Err(e) = saved {
+        if let Err(e) = store::write_atomic(&store::envelope_path(&self.data), &held.envelope()) {
             log::warn!("update: couldn't keep the release list: {e}");
             pq_said(&held, self.keys.pq);
             st.held = Some(held);
@@ -598,14 +586,6 @@ impl Updates {
         if have.is_some_and(|w| w.version == t.version && w.sha256 == t.sha256) {
             return;
         }
-        // A full disk can prevent saving the retry. Don't redraw while a worker finishes.
-        let st = self.lock();
-        if matches!(st.way_back, Dl::Downloading { .. })
-            || st.way_back_retry.as_ref().is_some_and(|p| p.version == t.version && p.sha256 == t.sha256 && now < p.at)
-        {
-            return;
-        }
-        drop(st);
         let path = store::way_back_plan_path(&self.data);
         let plan = match store::read_json::<store::WayBackPlan>(&path) {
             Some(p) if p.version == t.version && p.sha256 == t.sha256 => p,

@@ -642,7 +642,7 @@ pub async fn send_body(
     if capped.is_some() {
         c.count_spent(amount.saturating_add(max_fee), now)?;
     }
-    d.note_body(op, &prepared.tx, &c.address, &prepared.tx_id, false);
+    d.note_body(op, &prepared.tx.body, &c.address, &prepared.tx_id, false);
     let id = api.submit(&signed).await.map_err(|e| {
         if let ai_chain::api::ApiError::Refused { .. } = e {
             d.note_refused(&prepared.tx_id, &e.to_string());
@@ -652,7 +652,7 @@ pub async fn send_body(
     if id != prepared.tx_id {
         return Err("the node took the transaction under another txId".into());
     }
-    d.note_body(op, &prepared.tx, &c.address, &id, true);
+    d.note_body(op, &prepared.tx.body, &c.address, &id, true);
     Ok(Sent { op, tx_id: id, max_fee })
 }
 

@@ -318,16 +318,6 @@ fn path_of(s: &Snapshot, feed: &Feed, a: &Assessment) -> Path {
     Path::Auto
 }
 
-fn saved_failure<'a>(s: &'a Snapshot, a: &Assessment) -> Option<&'a str> {
-    let r = s.auto_rec.as_ref()?;
-    let latest = a.latest.as_ref()?;
-    let file = latest.file(s.file_name.as_deref()?)?;
-    if r.version != latest.version || r.sha256 != file.sha256 {
-        return None;
-    }
-    r.failed.as_deref()
-}
-
 /// The lines while automatic updates bring release `l`.
 fn auto_lines(s: &Snapshot, a: &Assessment, l: &str, v: &mut UpdateView) {
     let status = s.status.as_ref();
@@ -373,10 +363,7 @@ fn auto_lines(s: &Snapshot, a: &Assessment, l: &str, v: &mut UpdateView) {
         v.headline = words::downloading(version, *done, *size, left);
     } else if s.now_asked {
         v.headline = words::downloading(l, 0, v.file.as_ref().map_or(0, |f| f.size), None);
-    } else if let Some(why) = match &s.dl {
-        Dl::Failed { version, why, .. } if version == l => Some(why.as_str()),
-        _ => saved_failure(s, a),
-    } {
+    } else if let Dl::Failed { why, .. } = &s.dl {
         v.headline = words::available(l);
         v.tone = "warning".into();
         // A file that didn't match twice isn't fetched again by itself.
@@ -436,7 +423,6 @@ fn auto_view(s: &Snapshot, a: &Assessment, path: &Path) -> AutoView {
                 }
                 _ if s.now_asked => "DOWNLOADING".into(),
                 _ if s.ready_version.as_deref() == Some(l) => "READY".into(),
-                _ if saved_failure(s, a).is_some() => "IDLE".into(),
                 _ => {
                     out.download_at =
                         s.auto_rec.as_ref().filter(|r| r.version == l).map(|r| r.download_at.max(r.retry_at));

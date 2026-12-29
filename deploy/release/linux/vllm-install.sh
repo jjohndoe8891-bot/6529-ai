@@ -64,16 +64,8 @@ version=$(printf '%s\n' "$rows" | awk -F'\t' '$1 == "vllm" {print $2}')
 stamp=$(printf '%s\n' "$rows" | sha256sum | cut -d' ' -f1)
 
 if [ -x "$VENV/bin/vllm" ] && [ "$(cat "$VENV/.pins" 2>/dev/null)" = "$stamp" ]; then
-  # Repair environments made with a private umask without downloading again.
-  case $(stat -c %a "$VENV") in
-    *[57]) ;;
-    *) chmod -R go+rX "$VENV" ;;
-  esac
   log "vLLM $version is installed in $VENV already, from the same wheels"
 else
-  # The installer runs as root, but ai6529 needs the environment too.
-  old_umask=$(umask)
-  umask 022
   count=$(printf '%s\n' "$rows" | wc -l)
   bytes=$(printf '%s\n' "$rows" | awk -F'\t' '{s += $6} END {printf "%.1f", s / 1e9}')
   log "installing vLLM $version in $VENV: $count wheels, $bytes GB to download"
@@ -88,7 +80,6 @@ else
   # What the environment holds, with each wheel's license.
   { head -n 1 "$PINS"; printf '%s\n' "$rows"; } >"$VENV/wheels.tsv"
   printf '%s\n' "$stamp" >"$VENV/.pins"
-  umask "$old_umask"
 fi
 
 got=$(VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 "$VENV/bin/vllm" --version 2>/dev/null | tail -n 1 || true)
