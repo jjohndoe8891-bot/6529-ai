@@ -65,6 +65,11 @@ impl Backend for FakeBackend {
     fn checkpoint<'a>(&'a self, id: &'a SessionId, dir: &'a Path) -> BoxFuture<'a, Result<Checkpoint, HostError>> {
         Box::pin(async move {
             self.call(format!("checkpoint {id}"));
+            if id.as_str() == "retry"
+                && self.calls.lock().unwrap().iter().filter(|s| *s == "checkpoint retry").count() == 1
+            {
+                return Err(HostError::Io(std::io::Error::other("transient checkpoint failure")));
+            }
             let sha256 = "cd".repeat(32);
             let path = dir.join(format!("{sha256}.tar"));
             std::fs::create_dir_all(dir)?;
@@ -387,6 +392,38 @@ async fn an_app_key_reaches_only_the_sessions_it_started() {
     let (status, v) = env.call("POST", "/ai/v1/vm/sessions", &a, Some(resume)).await;
     assert_eq!(status, 201, "{v}");
     let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+async fn deadline(name: &str) {
+    let env = setup(name).await;
+    let mut body = create(name);
+    body["timeLimitSecs"] = json!(60);
+    let (status, v) = env.owner("POST", "/ai/v1/vm/sessions", Some(body)).await;
+    assert_eq!(status, 201, "{v}");
+    let host = env.offers.host().unwrap();
+    let id = SessionId::new(name).unwrap();
+    tokio::time::pause();
+    for _ in 0..6 {
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        if host.ends_ms(&id).await.is_none() {
+            break;
+        }
+    }
+    tokio::time::resume();
+    let (_, v) = env.owner("GET", "/ai/v1/vm/suspended", None).await;
+    assert_eq!(v["data"][0]["id"], name, "{v}");
+    std::fs::remove_dir_all(&env.dir).unwrap();
+}
+
+#[tokio::test]
+async fn sess_f_retry() {
+    deadline("retry").await;
+}
+
+#[tokio::test]
+async fn sess_f_control() {
+    deadline("success").await;
 }
 
 #[tokio::test]

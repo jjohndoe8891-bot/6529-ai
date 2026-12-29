@@ -302,7 +302,22 @@ pub(crate) fn watch_time_limit(offers: Arc<Offers>, id: SessionId, ends_ms: u64,
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         tokio::time::sleep(Duration::from_millis(ends_ms.saturating_sub(now))).await;
-        crate::offers::suspend_at_time_limit(&offers, &id, ends_ms, limit_secs).await;
+        if !crate::offers::suspend_at_time_limit(&offers, &id, ends_ms, limit_secs).await {
+            let Some(host) = offers.host() else { return };
+            if host.ends_ms(&id).await != Some(ends_ms) {
+                return;
+            }
+            // Retry a stopped workspace once, never stop a running session again.
+            tokio::time::sleep(crate::offers::SLEEP_WATCH_EVERY).await;
+            let Some(host) = offers.host() else { return };
+            let reason = format!("its time limit of {} ran out", crate::offers::time_words(limit_secs));
+            if let Err(e) = host
+                .suspend_checked(&id, offers.ipfs().as_deref(), offers.egress().as_deref(), Some(reason), Some(ends_ms))
+                .await
+            {
+                log::warn!("session {id}: time limit retry: {}", crate::offers::describe(&e));
+            }
+        }
     });
 }
 
