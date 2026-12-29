@@ -74,6 +74,8 @@ pub trait OfferSwitch: Send + Sync {
 /// Every offer's state and running pieces. All start off.
 #[derive(Default)]
 pub struct Offers {
+    /// The current network for scheduled wakes, without keeping it alive.
+    pub(crate) wake_net: RwLock<std::sync::Weak<Net>>,
     states: Mutex<BTreeMap<Offer, OfferState>>,
     ipfs: RwLock<Option<Arc<IpfsOffer>>>,
     egress: RwLock<Option<Arc<EgressOffer>>>,
@@ -2851,7 +2853,10 @@ pub fn watch_sleep(offers: Arc<Offers>) -> tokio::task::JoinHandle<()> {
                         }
                         Err(e) => log::warn!("session {id}: {why}, and its sleep failed: {}", describe(&e)),
                     },
-                    SleepAction::Wake(id, why) => match host.wake(&id, None, egress.as_deref(), None).await {
+                    SleepAction::Wake(id, why) => match {
+                        let net = offers.wake_net.read().unwrap_or_else(|e| e.into_inner()).upgrade();
+                        host.wake(&id, None, egress.as_deref(), net).await
+                    } {
                         Ok(view) => {
                             log::info!("session {id} woke: {why}");
                             if let (Some(ends), Some(secs)) = (view.ends_ms, view.time_limit_secs) {

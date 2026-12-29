@@ -246,6 +246,8 @@ impl ApiState {
         if let Some(registry) = self.offers.registry() {
             registry.set_network(net.as_ref());
         }
+        *self.offers.wake_net.write().unwrap_or_else(|e| e.into_inner()) =
+            net.as_ref().map(Arc::downgrade).unwrap_or_default();
         *self.network.write().unwrap_or_else(|e| e.into_inner()) = net;
     }
 

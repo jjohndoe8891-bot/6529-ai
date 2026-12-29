@@ -101,6 +101,22 @@ impl Backend for EchoBackend {
     fn status<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<GuestStatus, HostError>> {
         Box::pin(async { Ok(GuestStatus::Running) })
     }
+    fn sleep<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<ai_host::SleepInfo, HostError>> {
+        Box::pin(async {
+            Ok(ai_host::SleepInfo {
+                generation: 1,
+                slept_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+                    as u64,
+                disk_bytes: 0,
+                memory_bytes: 0,
+                memory_kept_bytes: 0,
+                took_ms: 0,
+            })
+        })
+    }
+    fn wake<'a>(&'a self, _: &'a SessionId, generation: u32) -> BoxFuture<'a, Result<ai_host::WakeInfo, HostError>> {
+        Box::pin(async move { Ok(ai_host::WakeInfo { generation, took_ms: 1, notes: String::new() }) })
+    }
     fn stop<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async { Ok(()) })
     }
@@ -691,6 +707,57 @@ async fn a_sessions_request_leaves_through_another_providers_proxy() {
     let (status, e) = vm_host.post("/ai/v1/vm/sessions", body).await;
     assert_eq!((status, e["error"]["code"].as_str()), (503, Some("offer_unavailable")), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sess_c_scheduled() {
+    wake_with_exit(true).await;
+}
+
+#[tokio::test]
+async fn sess_c_manual_control() {
+    wake_with_exit(false).await;
+}
+
+async fn wake_with_exit(scheduled: bool) {
+    let dir = temp_dir(if scheduled { "scheduled" } else { "manual" });
+    let exits = Offers::new();
+    exits.set_state(Offer::InternetAccess, OfferState::Running { detail: None });
+    exits.set_egress(Some(egress(&dir.join("exit")).await));
+    let exit = computer(exits, vec![]).await;
+    exit.provide(&["internet-access"]);
+    let offers = Offers::new();
+    vm_offer(&dir.join("vm"), &offers).await;
+    let vm = computer(offers.clone(), vec![exit.addr()]).await;
+    let peer = vm.wait_for("internet-access").await;
+    let mut body = session_body();
+    body["policy"] = json!({"egress_provider": peer, "allow":["*"]});
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let at = now() + 1500;
+    body["sleep"] = json!({"wakeAtMs":at});
+    let (status, view) = vm.post("/ai/v1/vm/sessions", body).await;
+    assert_eq!(status, 201, "{view}");
+    let path = format!("/ai/v1/vm/sessions/{}", view["id"].as_str().unwrap());
+    let (code, v) = vm.post(&format!("{path}/sleep"), json!({})).await;
+    assert_eq!(code, 200, "{v}");
+    let host = offers.host().unwrap();
+    assert!(matches!(host.sleep_actions(None, None, at).await.as_slice(), [ai_api::offers::SleepAction::Wake(..)]));
+    if scheduled {
+        tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()) + 10)).await;
+        let task = ai_api::offers::watch_sleep(offers);
+        for _ in 0..100 {
+            if host.asleep_sessions().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        task.abort();
+    } else {
+        let (code, v) = vm.post(&format!("{path}/wake"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+    }
+    assert!(host.asleep_sessions().is_empty(), "still asleep with network on");
+    assert_eq!(vm.get(&path).await.1["record"]["egress_provider"]["peer"], peer);
 }
 
 /// Asks `check` every 100 ms, for up to 10 seconds, until it has an answer.
