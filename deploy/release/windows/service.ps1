@@ -132,7 +132,7 @@ function Resolve-For {
 # administrator who approved it for another account, that account.
 $For = Resolve-For
 if ($Me -eq $System -and (Test-Path -LiteralPath $Record)) {
-    $rec = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json
+    $rec = Get-Content -LiteralPath $Record -Raw -Encoding UTF8 | ConvertFrom-Json
     $User = $rec.user
     $UserSid = $rec.sid
     $Data = $rec.data_dir
@@ -560,11 +560,17 @@ switch ($Action) {
             "registered the scheduled task '${Folder}Service' as $User; it stays stopped, as it was"
             return
         }
+        # A forced stop leaves the previous service's discovery file behind.
+        $api = Join-Path $Data 'run\api.json'
+        $before = (Get-Item -LiteralPath $api -ErrorAction SilentlyContinue).LastWriteTimeUtc
         Start-ScheduledTask -TaskPath $Folder -TaskName 'Service'
         "started the scheduled task '${Folder}Service' as $User"
-        $api = Join-Path $Data 'run\api.json'
-        for ($i = 0; $i -lt 60 -and -not (Test-Path $api); $i++) { Start-Sleep -Seconds 1 }
-        if (Test-Path $api) { "the service runs; its data folder is $Data" }
+        for ($i = 0; $i -le 60; $i++) {
+            $current = Get-Item -LiteralPath $api -ErrorAction SilentlyContinue
+            if ($current -and $current.LastWriteTimeUtc -ne $before) { break }
+            if ($i -lt 60) { Start-Sleep -Seconds 1 }
+        }
+        if ($i -le 60) { "the service runs; its data folder is $Data" }
         else { Write-Warning "the service has not started within 60 seconds; the task's history in Task Scheduler says why" }
     }
 }
