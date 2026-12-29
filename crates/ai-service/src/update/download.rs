@@ -113,6 +113,12 @@ impl Updates {
             };
             match mine {
                 Dl::Downloading { version, .. } if *version == t.version => return,
+                Dl::Downloading { .. } => {
+                    // Both workers would own the same part directory. Let the
+                    // old one leave it before the next round starts another.
+                    st.stop_gen += 1;
+                    return;
+                }
                 // Automatic rounds skip a finished file. Update now
                 // checks its contents again and can repair it.
                 Dl::Ready { version }
@@ -140,7 +146,12 @@ impl Updates {
         let me = self.clone();
         tokio::spawn(async move {
             let outcome = me.download(&t, p, gen).await;
-            me.after(&t, p, outcome);
+            if me.lock().stop_gen != gen {
+                me.set_slot(p, Dl::Idle);
+                me.wake.notify_one();
+            } else {
+                me.after(&t, p, outcome);
+            }
         });
     }
 

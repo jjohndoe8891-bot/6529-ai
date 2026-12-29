@@ -714,6 +714,46 @@ async fn the_releases_own_file_comes_only_while_it_is_the_newest() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn replace_download(p: Purpose) {
+    let server = Server::default();
+    let dir = tmp("replace-download");
+    let u = updates(server.start().await, &dir, Here::default());
+    let target = |v: &str| Target {
+        version: v.into(),
+        name: format!("file-{v}"),
+        size: 1,
+        sha256: ai_releases::sha256_hex(b"x"),
+    };
+    server.set("/ai/download/9.9.9/file-9.9.9", vec![ok(b"x", None)]);
+    u.start_download(target("9.9.8"), p);
+    let before = u.lock().stop_gen;
+    u.start_download(target("9.9.9"), Purpose::Update);
+    assert!(u.lock().stop_gen > before, "older worker still authorized");
+    if p == Purpose::Update {
+        assert!(matches!(u.dl_view(),Dl::Downloading{version,..} if version=="9.9.8"));
+        tokio::time::timeout(std::time::Duration::from_secs(3), u.wake.notified()).await.unwrap();
+        assert_eq!(u.dl_view(), Dl::Idle);
+        u.start_download(target("9.9.9"), Purpose::Update);
+    }
+    for _ in 0..200 {
+        if matches!(u.dl_view(), Dl::Ready { .. }) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(u.ready_for(&target("9.9.9")).is_some());
+    assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn c3_way_back_control() {
+    replace_download(Purpose::WayBack).await;
+}
+#[tokio::test]
+async fn c3_replace_update() {
+    replace_download(Purpose::Update).await;
+}
+
 #[tokio::test]
 async fn a_download_of_another_file_is_not_ready() {
     let dir = tmp("ready-other");
