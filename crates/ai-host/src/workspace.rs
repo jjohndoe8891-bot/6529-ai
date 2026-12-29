@@ -493,6 +493,38 @@ mod tests {
         fs::write(dir.join(format!("{}.txt", "n".repeat(120))), "long name").unwrap();
     }
 
+    fn round_trip_zeros(hole: bool) {
+        let root = temp_dir(if hole { "hole" } else { "dense" });
+        let ws = root.join("ws");
+        fs::create_dir(&ws).unwrap();
+        let zeros = vec![0u8; 1 << 20];
+        let file = ws.join("zeros");
+        if hole {
+            File::create(file).unwrap().set_len(zeros.len() as u64).unwrap();
+        } else {
+            fs::write(file, &zeros).unwrap();
+        }
+        let cp = checkpoint(&ws, &root.join("checkpoints")).unwrap();
+        let back = root.join("back");
+        let checked = check(&cp.path);
+        let restored = restore(&cp.path, &back, false);
+        assert!(checked.is_ok() && restored.is_ok(), "{} bytes: {checked:?}, {restored:?}", cp.bytes);
+        let bytes = fs::read(back.join("zeros")).unwrap();
+        assert_eq!(bytes.len(), zeros.len());
+        assert!(bytes == zeros);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_round_trips_a_hole() {
+        round_trip_zeros(true);
+    }
+
+    #[test]
+    fn checkpoint_round_trips_written_zeros() {
+        round_trip_zeros(false);
+    }
+
     #[test]
     fn checkpoint_and_restore_round_trip() {
         let root = temp_dir("roundtrip");

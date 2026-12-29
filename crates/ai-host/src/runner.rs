@@ -443,6 +443,41 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    async fn run_with_input(size: usize, sleep: bool) {
+        let input = vec![42; size];
+        let cmd = if sleep { HostCommand::new("sleep", ["30"]) } else { HostCommand::new("cat", ["-"]) };
+        let runner = ProcessRunner::default();
+        let run = runner.run(&cmd, &input, sleep.then_some(Duration::from_secs(1)));
+        let result = tokio::time::timeout(Duration::from_secs(10), run).await.expect("outer deadline elapsed");
+        if sleep {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        } else {
+            let output = result.unwrap();
+            assert!(output.success());
+            assert!(output.stdout == input);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_small_control() {
+        run_with_input(1024, false).await;
+        run_with_input(1024, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_large_echo() {
+        run_with_input(1 << 20, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_large_timeout() {
+        run_with_input(1 << 20, true).await;
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_daemon_holding_the_pipes_does_not_hold_the_command() {
         use super::{HostCommand, ProcessRunner, Runner};
