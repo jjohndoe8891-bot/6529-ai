@@ -37,7 +37,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 struct System {
     group_exists: bool,
     user_groups: &'static str,
-    setfacl: bool,
+    setfacl: Option<&'static str>,
 }
 
 /// Runs folders.sh with `sudo_user` as SUDO_USER. Returns the test's
@@ -57,8 +57,8 @@ fn run_folders(tag: &str, sys: System, sudo_user: Option<&str>) -> (PathBuf, Str
     stub(&bin, "id", &format!("[ \"$1\" = -nG ] && echo '{groups}'; [ \"$1\" = nobody-here ] && exit 1; exit 0"));
     let calls = dir.join("calls.log");
     std::fs::write(&calls, "").unwrap();
-    let path = if sys.setfacl {
-        stub(&bin, "setfacl", "exit 0");
+    let path = if let Some(body) = sys.setfacl {
+        stub(&bin, "setfacl", body);
         format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
     } else {
         for tool in ["mkdir", "chmod", "tr", "grep"] {
@@ -85,7 +85,8 @@ fn place(dir: &Path) -> PathBuf {
 
 #[test]
 fn the_place_is_made_for_its_own_group_setgid_2770_and_the_service_joins_it() {
-    let (dir, calls, out) = run_folders("fresh", System { group_exists: false, user_groups: "", setfacl: true }, None);
+    let (dir, calls, out) =
+        run_folders("fresh", System { group_exists: false, user_groups: "", setfacl: Some("exit 0") }, None);
     let meta = std::fs::metadata(place(&dir)).unwrap();
     assert!(meta.is_dir());
     assert_eq!(meta.permissions().mode() & 0o7777, 0o2770);
@@ -100,9 +101,19 @@ fn the_place_is_made_for_its_own_group_setgid_2770_and_the_service_joins_it() {
 }
 
 #[test]
+fn failed_setfacl_warns_and_continues() {
+    let sys =
+        System { group_exists: false, user_groups: "", setfacl: Some("echo 'Operation not supported' >&2; exit 1") };
+    let (dir, calls, out) = run_folders("unsupported", sys, Some("alice"));
+    assert_eq!(std::fs::metadata(place(&dir)).unwrap().permissions().mode() & 0o7777, 0o2770);
+    assert!(calls.contains("setfacl -m"), "{calls}");
+    assert!(calls.contains("usermod -a -G 6529-ai-folders alice"), "{calls}");
+    assert!(out.contains("setfacl failed") && out.contains("umask"), "{out}");
+}
+
+#[test]
 fn without_setfacl_the_place_is_made_and_the_install_says_how_to_add_it() {
-    let (dir, calls, out) =
-        run_folders("no-acl", System { group_exists: false, user_groups: "", setfacl: false }, None);
+    let (dir, calls, out) = run_folders("no-acl", System { group_exists: false, user_groups: "", setfacl: None }, None);
     assert_eq!(std::fs::metadata(place(&dir)).unwrap().permissions().mode() & 0o7777, 0o2770);
     assert!(calls.contains("usermod -a -G 6529-ai-folders ai6529"), "{calls}");
     assert!(!calls.contains("setfacl"), "{calls}");
@@ -112,8 +123,11 @@ fn without_setfacl_the_place_is_made_and_the_install_says_how_to_add_it() {
 
 #[test]
 fn the_user_who_ran_sudo_joins_the_group_and_is_told_when_it_counts() {
-    let (_, calls, out) =
-        run_folders("sudo", System { group_exists: true, user_groups: "alice adm sudo", setfacl: true }, Some("alice"));
+    let (_, calls, out) = run_folders(
+        "sudo",
+        System { group_exists: true, user_groups: "alice adm sudo", setfacl: Some("exit 0") },
+        Some("alice"),
+    );
     assert!(!calls.contains("groupadd"), "{calls}");
     assert!(calls.contains("usermod -a -G 6529-ai-folders alice"), "{calls}");
     assert!(out.contains("added alice to the group 6529-ai-folders"), "{out}");
@@ -130,7 +144,7 @@ fn root_a_member_already_and_an_unknown_user_are_left_as_they_are() {
         ("none", None, ""),
     ] {
         let (dir, calls, out) =
-            run_folders(tag, System { group_exists: true, user_groups: groups, setfacl: true }, user);
+            run_folders(tag, System { group_exists: true, user_groups: groups, setfacl: Some("exit 0") }, user);
         let added: Vec<&str> = calls.lines().filter(|l| l.starts_with("usermod")).collect();
         assert_eq!(added, ["usermod -a -G 6529-ai-folders ai6529"], "{tag}: {calls}");
         assert!(!out.contains("added"), "{tag}: {out}");
@@ -140,7 +154,8 @@ fn root_a_member_already_and_an_unknown_user_are_left_as_they_are() {
 
 #[test]
 fn an_upgrade_keeps_what_the_place_holds_and_sets_its_mode_again() {
-    let (dir, _, _) = run_folders("upgrade", System { group_exists: true, user_groups: "", setfacl: true }, None);
+    let (dir, _, _) =
+        run_folders("upgrade", System { group_exists: true, user_groups: "", setfacl: Some("exit 0") }, None);
     std::fs::write(place(&dir).join("notes.txt"), "kept").unwrap();
     std::fs::set_permissions(place(&dir), std::fs::Permissions::from_mode(0o755)).unwrap();
     // Run again over the same root.

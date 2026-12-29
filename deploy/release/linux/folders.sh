@@ -31,7 +31,9 @@ mkdir -p "$DIR"
 chown root:"$GROUP" "$DIR"
 chmod 2770 "$DIR"
 if command -v setfacl >/dev/null 2>&1; then
-  setfacl -m "g:$GROUP:rwx" -m "d:g:$GROUP:rwx" -m d:m::rwx "$DIR"
+  if ! setfacl -m "g:$GROUP:rwx" -m "d:g:$GROUP:rwx" -m d:m::rwx "$DIR"; then
+    log "setfacl failed on $DIR. Without a default ACL your umask may prevent the service from writing in new folders. Check ACL support and retry: sudo /opt/6529-ai/share/folders.sh"
+  fi
 else
   log "setfacl is missing: it comes with the acl package. Until it is installed, a folder you make in /var/lib/6529-ai-folders gets your umask's mode, and with the usual umask 022 the service can't write in it. To set the place up with it: sudo apt install acl && sudo /opt/6529-ai/share/folders.sh"
 fi
