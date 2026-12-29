@@ -7,6 +7,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Writes `bytes` to `path` through a temporary file, 0600 on Unix (the
 /// data folder's permissions on Windows).
@@ -60,9 +61,12 @@ pub fn write_private_new(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     }
 }
 
-/// A temporary name beside `path` that no other process uses.
+/// A temporary name beside `path` that no other process and no other call
+/// uses: two calls at once must not write, link or remove each other's file.
 fn temporary(path: &Path, dir: &Path) -> PathBuf {
-    dir.join(format!(".{}.{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("f"), std::process::id()))
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("f");
+    dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// Makes `dir`, 0700 on Unix.
