@@ -233,6 +233,25 @@ impl Updates {
             Ok(false) => self.set_slot(p, Dl::Idle),
             Err(why) => {
                 log::info!("update: the download of {} failed: {why}", t.name);
+                if p == Purpose::WayBack {
+                    let mut st = self.lock();
+                    let plan = store::WayBackPlan {
+                        version: t.version.clone(),
+                        sha256: t.sha256.clone(),
+                        // A second mismatch rules out this file until its digest changes.
+                        at: if why.contains("didn't match the list twice") {
+                            u64::MAX
+                        } else {
+                            now + 3600 + random_u64() % 3601
+                        },
+                    };
+                    if let Err(e) = store::write_json(&store::way_back_plan_path(&self.data), &plan) {
+                        log::info!("update: couldn't keep the way-back retry: {e}");
+                    }
+                    st.way_back_retry = Some(plan);
+                    st.way_back = Dl::Failed { version: t.version.clone(), why };
+                    return;
+                }
                 self.set_slot(p, Dl::Failed { version: t.version.clone(), why: why.clone() });
                 if p == Purpose::Update {
                     let mut st = self.lock();

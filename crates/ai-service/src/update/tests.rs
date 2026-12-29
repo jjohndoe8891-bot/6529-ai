@@ -255,6 +255,7 @@ fn updates(port: u16, dir: &std::path::Path, here: Here) -> Arc<Updates> {
             auto: None,
             dl: Dl::Idle,
             way_back: Dl::Idle,
+            way_back_retry: None,
             seen: SeenRecord::default(),
             notes: BTreeMap::new(),
             now_asked: None,
@@ -595,6 +596,66 @@ async fn a_list_naming_another_file_counts_the_failures_again() {
     assert_eq!(r.sha256, ai_releases::sha256_hex(b"two"));
     assert_eq!(r.download_at, later, "the wait drawn before stays");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn way_back_retry(fault: &str) {
+    let server = Server::default();
+    let port = server.start().await;
+    let dir = tmp("retry-way-back");
+    let here = Here { install: Some(records::Install::Windows), ..Default::default() };
+    let u = updates(port, &dir, here);
+    let v = env!("CARGO_PKG_VERSION");
+    let name = format!("6529-ai-{v}-windows-x64-setup.exe");
+    u.take(verified(&feed(600, v, (&name, b"abc")).canonical())).unwrap();
+    let noon = now_unix() / 86400 * 86400 + 43200;
+    store::write_json(
+        &store::way_back_plan_path(&dir),
+        &store::WayBackPlan { version: v.into(), sha256: ai_releases::sha256_hex(b"abc"), at: 1 },
+    )
+    .unwrap();
+    server.set(&format!("/ai/download/{v}/{name}"), vec![ok(b"bad", None)]);
+    if !fault.is_empty() {
+        if fault == "disk" {
+            std::fs::write(store::way_back_dir(&dir), b"x").unwrap();
+        }
+        u.way_back_tick(noon);
+        for _ in 0..200 {
+            if matches!(u.lock().way_back, Dl::Failed { .. }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(matches!(u.lock().way_back, Dl::Failed { .. }));
+        assert_eq!(server.hits.load(Ordering::SeqCst), if fault == "disk" { 0 } else { 2 });
+    }
+    let tick = if fault == "disk" {
+        if records::in_vote_window(now_unix() + 20) {
+            noon - 86400
+        } else {
+            now_unix() + 20
+        }
+    } else {
+        noon + 20
+    };
+    u.way_back_tick(tick);
+    assert_eq!(matches!(u.lock().way_back, Dl::Downloading { .. }), fault.is_empty());
+    if fault == "disk" {
+        u.way_back_tick(records::after_vote_window(now_unix() + 7201));
+        assert!(matches!(u.lock().way_back, Dl::Downloading { .. }));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn c2_idle_control() {
+    way_back_retry("").await;
+}
+#[tokio::test]
+async fn c2_mismatch() {
+    way_back_retry("hash").await;
+}
+#[tokio::test]
+async fn c2_backoff() {
+    way_back_retry("disk").await;
 }
 
 #[tokio::test]
