@@ -81,6 +81,7 @@ pub(crate) const WAY_BACK_SPREAD_SECS: u64 = if cfg!(feature = "test-feed") { 30
 /// The service's state of the release check.
 pub(crate) struct State {
     pub held: Option<Held>,
+    unsaved: bool,
     pub checked: Option<u64>,
     pub error: Option<String>,
     pub failures: u32,
@@ -158,6 +159,7 @@ impl Updates {
             started_mono: Instant::now(),
             st: Mutex::new(State {
                 held: None,
+                unsaved: false,
                 checked: None,
                 error: None,
                 failures: 0,
@@ -369,10 +371,18 @@ impl Updates {
                 if held.feed != h.feed {
                     return Err("two different release lists have the same sequence".into());
                 }
+                // A re-signing must not replace the copy we first accepted.
+                if st.unsaved {
+                    store::write_atomic(&store::envelope_path(&self.data), &h.envelope())
+                        .map_err(|e| format!("the newest release list still couldn't be saved ({e})"))?;
+                    st.unsaved = false;
+                }
                 return Ok(());
             }
         }
-        if let Err(e) = store::write_atomic(&store::envelope_path(&self.data), &held.envelope()) {
+        let saved = store::write_atomic(&store::envelope_path(&self.data), &held.envelope());
+        st.unsaved = saved.is_err();
+        if let Err(e) = saved {
             log::warn!("update: couldn't keep the release list: {e}");
             pq_said(&held, self.keys.pq);
             st.held = Some(held);

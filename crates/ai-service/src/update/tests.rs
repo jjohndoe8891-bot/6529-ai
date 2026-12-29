@@ -246,6 +246,7 @@ fn updates(port: u16, dir: &std::path::Path, here: Here) -> Arc<Updates> {
         started_mono: Instant::now(),
         st: Mutex::new(State {
             held: None,
+            unsaved: false,
             checked: None,
             error: None,
             failures: 0,
@@ -268,6 +269,39 @@ fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("ai-update-{name}-{}-{}", std::process::id(), random_u64() % 100_000));
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+fn save_twice(block: bool) {
+    let dir = tmp("save-again");
+    let u = updates(0, &dir, Here::default());
+    let body = |seq| feed(seq, env!("CARGO_PKG_VERSION"), ("f", b"x")).canonical();
+    u.take(verified(&body(100))).unwrap();
+    let path = store::envelope_path(&dir);
+    let sequence = || Held::from_envelope(&std::fs::read(&path).unwrap(), test_trust()).unwrap().feed.sequence;
+    let next = body(101);
+    let blocked = path.with_extension("envelope.new");
+    if block {
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(u.take(verified(&next)).is_err());
+        assert_eq!(sequence(), 100);
+        assert_eq!(u.lock().held.as_ref().unwrap().feed.sequence, 101);
+        std::fs::remove_dir(blocked).unwrap();
+    } else {
+        u.take(verified(&next)).unwrap();
+    }
+    u.take(verified(&next)).unwrap();
+    assert_eq!(sequence(), 101);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn c1_save_control() {
+    save_twice(false);
+}
+
+#[tokio::test]
+async fn c1_retry_save() {
+    save_twice(true);
 }
 
 #[test]
