@@ -413,6 +413,17 @@ pub(crate) fn exec_json(out: &ai_host::ExecOutput) -> Value {
     })
 }
 
+/// Like finish_setup, let the host finish bookkeeping even if the client
+/// goes away while the backend is changing the sandbox or workspace.
+async fn finish_action<T: Send + 'static>(
+    action: impl std::future::Future<Output = Result<T, HostFail>> + Send + 'static,
+) -> Result<T, Response<Body>> {
+    tokio::spawn(action)
+        .await
+        .unwrap_or_else(|_| Err(HostFail::Unavailable("Session operation stopped. Check the session list.".into())))
+        .map_err(host_error)
+}
+
 /// `/ai/v1/vm/sessions/{id}` and its actions.
 pub(crate) async fn session(req: Request<Incoming>, ctx: &Ctx, rest: &str, caller: &Caller) -> Reply {
     let host = host(ctx)?;
@@ -447,19 +458,23 @@ pub(crate) async fn session(req: Request<Incoming>, ctx: &Ctx, rest: &str, calle
         }
         (Method::POST, Some("checkpoint")) => {
             let ipfs = ctx.state.offers.ipfs();
-            let cp = host.checkpoint(&id, ipfs.as_deref()).await.map_err(host_error)?;
+            let session = id.clone();
+            let cp = finish_action(async move { host.checkpoint(&session, ipfs.as_deref()).await }).await?;
             log::info!("session {id}: checkpoint {} ({} bytes), {}", cp.sha256, cp.bytes, kept_where(&cp));
             Ok(json(StatusCode::OK, &cp))
         }
         (Method::POST, Some("suspend")) => {
             let (ipfs, egress) = (ctx.state.offers.ipfs(), ctx.state.offers.egress());
-            let s = host.suspend(&id, ipfs.as_deref(), egress.as_deref()).await.map_err(host_error)?;
+            let session = id.clone();
+            let s =
+                finish_action(async move { host.suspend(&session, ipfs.as_deref(), egress.as_deref()).await }).await?;
             log::info!("session {id} suspended: checkpoint {}, {}", s.checkpoint.sha256, kept_where(&s.checkpoint));
             Ok(json(StatusCode::OK, &s))
         }
         (Method::POST, Some("stop")) => {
             let egress = ctx.state.offers.egress();
-            let record = host.stop(&id, egress.as_deref()).await.map_err(host_error)?;
+            let session = id.clone();
+            let record = finish_action(async move { host.stop(&session, egress.as_deref()).await }).await?;
             log::info!("session {id} ended after {} ms of running", record.run_ms);
             Ok(json(StatusCode::OK, &record))
         }
