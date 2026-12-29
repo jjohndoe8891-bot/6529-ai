@@ -527,6 +527,53 @@ async fn a_download_resumes_and_is_kept_only_when_it_matches() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
+async fn late_failure(next: &str, bytes: &[u8]) {
+    let server = Server::default();
+    let dir = tmp("late-failure");
+    let u =
+        updates(server.start().await, &dir, Here { install: Some(records::Install::Windows), ..Default::default() });
+    let hold = |seq, v: &str, b: &[u8]| {
+        u.take(verified(&feed(seq, v, (&format!("6529-ai-{v}-windows-x64-setup.exe"), b)).canonical())).unwrap()
+    };
+    hold(900, "9.9.8", b"one");
+    u.auto_tick();
+    let (a, _) = u.target_for(&u.lock()).unwrap();
+    server.set(&format!("/ai/download/{}/{}", a.version, a.name), vec![ok(b"bad", None)]);
+    // A was selected before the scheduler switched records. Dispatch the
+    // captured work after the tick so vote-window cancellation cannot intervene.
+    hold(901, next, bytes);
+    u.auto_tick();
+    let same = u.lock().auto.as_ref().unwrap().sha256 == a.sha256 && next == a.version;
+    u.start_download(a, Purpose::Update);
+    for _ in 0..200 {
+        if matches!(u.dl_view(), Dl::Failed { .. }) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+    assert!(matches!(u.dl_view(), Dl::Failed { .. }));
+    let rec = store::read_json::<AutoRecord>(&store::auto_path(&dir)).unwrap();
+    let shown = view::compose(&u).details.iter().any(|d| d.contains("The download failed"));
+    assert_eq!(
+        (rec.version.as_str(), rec.failed.is_some(), rec.retry_at != 0, rec.failures, shown),
+        (next, same, same, u32::from(same), same)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn c4_control() {
+    late_failure("9.9.8", b"one").await;
+}
+#[tokio::test]
+async fn c4_new_release() {
+    late_failure("9.9.9", b"one").await;
+}
+#[tokio::test]
+async fn c4_new_file() {
+    late_failure("9.9.8", b"two").await;
+}
+
 #[tokio::test]
 async fn a_list_naming_another_file_counts_the_failures_again() {
     let dir = tmp("refile");

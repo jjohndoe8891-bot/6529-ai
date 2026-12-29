@@ -73,7 +73,14 @@ pub fn snapshot(u: &Updates) -> Snapshot {
         notes: latest.as_ref().and_then(|v| st.notes.get(v).cloned()),
         whats_new_notes: st.notes.get(&u.version).cloned(),
         feed,
-        dl: st.dl.clone(),
+        dl: match &st.dl {
+            Dl::Failed { version, sha256, .. }
+                if !target.as_ref().is_some_and(|t| t.version == *version && t.sha256 == *sha256) =>
+            {
+                Dl::Idle
+            }
+            dl => dl.clone(),
+        },
         auto_rec: st.auto.clone(),
         ready_version: ready.map(|r| r.version),
         status,
@@ -601,7 +608,7 @@ pub(crate) mod tests {
     fn a_failed_download_says_when_it_is_tried_again() {
         let mut s = snap();
         newer(&mut s);
-        s.dl = Dl::Failed { version: "0.1.0-rc.4".into(), why: "HTTP 503".into() };
+        s.dl = Dl::Failed { version: "0.1.0-rc.4".into(), sha256: "ab".repeat(32), why: "HTTP 503".into() };
         s.auto_rec = Some(AutoRecord { version: "0.1.0-rc.4".into(), failures: 1, ..Default::default() });
         let v = render(&s);
         assert!(v
@@ -609,7 +616,7 @@ pub(crate) mod tests {
             .contains(&"The download failed: HTTP 503. 6529 AI tries again in an hour or two.".to_string()));
         assert!(v.buttons.contains(&"Try again".to_string()));
         let why = "6529-ai-0.1.0-rc.4-windows-x64-setup.exe didn't match the list twice";
-        s.dl = Dl::Failed { version: "0.1.0-rc.4".into(), why: why.into() };
+        s.dl = Dl::Failed { version: "0.1.0-rc.4".into(), sha256: "ab".repeat(32), why: why.into() };
         s.auto_rec.as_mut().unwrap().failed = Some(why.into());
         let v = render(&s);
         assert!(

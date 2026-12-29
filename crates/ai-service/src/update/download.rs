@@ -50,6 +50,7 @@ pub enum Dl {
     },
     Failed {
         version: String,
+        sha256: String,
         why: String,
     },
 }
@@ -193,7 +194,7 @@ impl Updates {
                 self.set_slot(p, Dl::Ready { version: t.version.clone() });
                 if p == Purpose::Update {
                     let mut st = self.lock();
-                    if let Some(r) = st.auto.as_mut() {
+                    if let Some(r) = st.auto.as_mut().filter(|r| r.version == t.version && r.sha256 == t.sha256) {
                         r.failures = 0;
                         r.retry_at = 0;
                         r.failed = None;
@@ -233,22 +234,20 @@ impl Updates {
             Ok(false) => self.set_slot(p, Dl::Idle),
             Err(why) => {
                 log::info!("update: the download of {} failed: {why}", t.name);
-                self.set_slot(p, Dl::Failed { version: t.version.clone(), why: why.clone() });
+                self.set_slot(p, Dl::Failed { version: t.version.clone(), sha256: t.sha256.clone(), why: why.clone() });
                 if p == Purpose::Update {
                     let mut st = self.lock();
                     if st.now_asked.as_ref() == Some(t) {
                         st.now_asked = None;
                     }
-                    if let Some(r) = st.auto.as_mut() {
+                    if let Some(r) = st.auto.as_mut().filter(|r| r.version == t.version && r.sha256 == t.sha256) {
                         r.failures += 1;
                         // An hour or two later.
                         r.retry_at = now + 3600 + random_u64() % 3601;
                         if why.contains("didn't match the list twice") {
                             r.failed = Some(why);
                         }
-                        let rec = r.clone();
-                        drop(st);
-                        let _ = store::write_json(&store::auto_path(&self.data), &rec);
+                        let _ = store::write_json(&store::auto_path(&self.data), r);
                     }
                 }
             }

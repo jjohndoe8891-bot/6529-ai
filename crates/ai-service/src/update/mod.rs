@@ -533,13 +533,14 @@ impl Updates {
                             }
                         }
                     }
+                    // Serialize the file with the worker's failure updates.
+                    if let Some(rec) = &st.auto {
+                        if let Err(e) = store::write_json(&store::auto_path(&self.data), rec) {
+                            log::info!("update: couldn't keep update/auto.json: {e}");
+                        }
+                    }
                     st.auto.clone()
                 };
-                if let Some(rec) = &rec {
-                    if let Err(e) = store::write_json(&store::auto_path(&self.data), rec) {
-                        log::info!("update: couldn't keep update/auto.json: {e}");
-                    }
-                }
                 let Some(rec) = rec else { return };
                 if rec.failed.is_some() && !now_asked {
                     return;
