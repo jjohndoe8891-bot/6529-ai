@@ -220,7 +220,27 @@ impl OfferRuntime {
 
 impl OfferSwitch for Inner {
     fn set(&self, offer: Offer, on: bool) -> SwitchFuture<'_> {
-        Box::pin(self.switch(offer, on))
+        Box::pin(async move {
+            // Once the choice is saved, finish changing the running parts
+            // even if the request goes away while an engine exits.
+            let inner = self.me.upgrade().ok_or("The service is stopping.")?;
+            tokio::spawn(async move { inner.switch(offer, on).await })
+                .await
+                .map_err(|e| format!("Offer switch stopped: {e}"))?
+        })
+    }
+
+    fn restart_ipfs(&self) -> SwitchFuture<'_> {
+        Box::pin(async move {
+            // Keep the owner's choice unchanged and the two steps together.
+            // A concurrent switch off or service shutdown takes precedence.
+            let mut parts = self.parts.lock().await;
+            if self.offers.switch().is_some() && parts.ipfs.is_some() {
+                self.stop_offer(&mut parts, Offer::Ipfs).await;
+                self.start_offer(&mut parts, Offer::Ipfs).await;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -234,6 +254,9 @@ impl ServeSwitch for Inner {
 impl Inner {
     async fn switch(&self, offer: Offer, on: bool) -> Result<(), String> {
         let mut parts = self.parts.lock().await;
+        if self.offers.switch().is_none() {
+            return Err("The service is stopping.".into());
+        }
         // Kept first: a choice that can't be kept changes nothing.
         parts.choices.set(offer, on)?;
         parts.cfg.set_enabled(offer, on);
@@ -2453,6 +2476,72 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[tokio::test]
+    async fn switch_lifetime_disconnected() {
+        switch_lifetime(true).await;
+    }
+
+    #[tokio::test]
+    async fn switch_lifetime_connected() {
+        switch_lifetime(false).await;
+    }
+
+    async fn switch_lifetime(disconnect: bool) {
+        let data = temp_dir(if disconnect { "dropped-switch" } else { "held-switch" });
+        let inference = inference(&data, &attached_model());
+        let engines = inference.engines.clone();
+        let offers = Offers::new();
+        let rt = OfferRuntime::start(&Default::default(), inference, &data, offers.clone());
+        let switch = switch(&offers).await;
+        let ready = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while engines.find("tiny").map(|h| h.state()) != Some(ai_engines::EngineState::Ready) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        ready().await;
+        // An attached model has no stop task. Keep stop_all pending with
+        // a second engine whose shutdown we control.
+        let tiny = engines.find("tiny").unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        engines.add("slow", tiny.modality, tiny.engine, vec![]).unwrap().run_service(
+            "http://127.0.0.1:1".into(),
+            None,
+            async move {
+                entered.send(()).unwrap();
+                paused.await.unwrap();
+            },
+        );
+        let mut off = switch.set(Offer::Inference, false);
+        tokio::select! {
+            result = &mut off => panic!("expected a pending stop: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), waiting) => result.unwrap().unwrap(),
+        }
+        if disconnect {
+            drop(off);
+            resume.send(()).unwrap();
+        } else {
+            resume.send(()).unwrap();
+            off.await.unwrap();
+        }
+        assert_eq!(Choices::load(&data).get(Offer::Inference), Some(false));
+        // A detached stop owns parts until all engine handles are cleared.
+        drop(rt.inner.parts.lock().await);
+        let stopped = offers.state(Offer::Inference);
+        switch.set(Offer::Inference, true).await.unwrap();
+        let restarted = offers.state(Offer::Inference);
+        if running(&restarted) {
+            ready().await;
+        }
+        rt.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(stopped == OfferState::Off && running(&restarted), "{stopped:?} -> {restarted:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inference_stops_its_engines_and_starts_them_again() {
         let data = temp_dir("inference");
@@ -2643,8 +2732,8 @@ pub(crate) mod tests {
         // The page turns announcing off; the next start reads it.
         ai_api::ipfs::save_choice(&data, &ai_api::ipfs::IpfsChoice { announce: Some(false), ..Default::default() })
             .unwrap();
-        switch.set(Offer::Ipfs, false).await.unwrap();
-        switch.set(Offer::Ipfs, true).await.unwrap();
+        switch.restart_ipfs().await.unwrap();
+        assert_eq!(Choices::load(&data).get(Offer::Ipfs), None, "a restart isn't a change to the offer choice");
         let up = wait_for(&offers, Offer::Ipfs, running).await;
         assert!(up.detail().unwrap().contains("announcing nothing"), "{up:?}");
         assert_eq!(offers.ipfs().unwrap().pinner.limit(), 1_000_000_000, "the config's limit again");
