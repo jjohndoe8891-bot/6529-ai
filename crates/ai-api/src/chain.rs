@@ -1315,8 +1315,10 @@ const OPEN_MARGIN_MS: u64 = 10 * 60_000;
 const OPEN_MARGIN_REAL_MS: u64 = 60_000;
 
 /// The milliseconds from now to a channel's end date: `hours`, else `days`,
-/// else 7 days, each 1 hour to 90 days, plus up to `margin` for the
-/// opening to reach a block.
+/// else 7 days, each 1 hour to 90 days, plus `margin` for the opening to
+/// reach a block. The end stays `margin` within the chain's 90 days, since
+/// this computer's clock can be ahead of the block's time: the longest
+/// channel is that much short of 90 days.
 ///
 /// # Errors
 ///
@@ -1330,7 +1332,7 @@ fn channel_lifetime(days: Option<u64>, hours: Option<u64>, margin: u64) -> Resul
     if !(MIN_LIFETIME_MS..=MAX_LIFETIME_MS).contains(&ms) {
         return Err("a channel lasts 1 hour to 90 days".into());
     }
-    Ok(ms + margin.min(MAX_LIFETIME_MS - ms))
+    Ok((ms + margin).min(MAX_LIFETIME_MS - margin))
 }
 
 /// Refuses a CHANNEL_OPEN whose end date is less than the chain's least
@@ -1744,10 +1746,26 @@ mod tests {
         assert_eq!(channel_lifetime(None, Some(1), m), Ok(h + 600_000));
         assert_eq!(channel_lifetime(Some(2), None, m), Ok(48 * h + 600_000));
         assert_eq!(channel_lifetime(None, Some(1), 3 * h), Ok(4 * h), "a wider margin on a fast chain clock");
-        assert_eq!(channel_lifetime(Some(90), None, m), Ok(MAX_LIFETIME_MS), "no margin past the most");
+        assert_eq!(channel_lifetime(Some(90), None, m), Ok(MAX_LIFETIME_MS - m), "a margin inside the most");
         assert!(channel_lifetime(None, Some(0), m).is_err());
         assert!(channel_lifetime(Some(91), None, m).is_err());
         assert!(channel_lifetime(Some(1), Some(1), m).is_err());
+    }
+
+    /// The chain takes a channel whose end is at most 90 days past the
+    /// block it opens in. A block can be dated behind this computer's clock.
+    #[test]
+    fn a_90_day_channel_opens_from_a_clock_that_runs_ahead() {
+        let now = 1_796_774_400_000_u64;
+        for (days, ahead) in [(89, 30_000), (90, 0), (90, 30_000), (90, 5 * 60_000)] {
+            let expires_at = now + channel_lifetime(Some(days), None, OPEN_MARGIN_MS).unwrap();
+            let block = now - ahead;
+            assert!(
+                expires_at - block <= MAX_LIFETIME_MS,
+                "{days} days, clock {ahead} ms ahead: {} ms past the most",
+                expires_at - block - MAX_LIFETIME_MS
+            );
+        }
     }
 
     #[test]
