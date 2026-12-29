@@ -688,6 +688,39 @@ async fn a_tar_with_a_path_outside_the_workspace_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn regression_resume_one_name() {
+    resume_links(0).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn regression_resume_hard_links() {
+    resume_links(3).await;
+}
+
+#[cfg(unix)]
+async fn resume_links(links: usize) {
+    let dir = temp_dir(&format!("resume-links-{links}"));
+    let h = host(&dir, None).await;
+    let mut request = create("w-1");
+    request["limits"]["disk_bytes"] = json!(64 << 20);
+    let (status, v) = h.env.post("/ai/v1/vm/sessions", request).await;
+    assert_eq!(status, 201, "{v}");
+    let ws = h.backend.workspace(&SessionId::new("w-1").unwrap());
+    std::fs::write(ws.join("original"), vec![7; 17 << 20]).unwrap();
+    for i in 0..links {
+        std::fs::hard_link(ws.join("original"), ws.join(i.to_string())).unwrap();
+    }
+    let (status, s) = h.env.post("/ai/v1/vm/sessions/w-1/suspend", json!({})).await;
+    assert_eq!(status, 200, "{s}");
+    assert!(!ws.exists());
+    let (status, v) = h.env.post("/ai/v1/vm/sessions", resume_body(&s, false)).await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(status, 201, "{v}");
+}
+
 #[tokio::test]
 async fn with_ipfs_off_suspend_keeps_a_local_checkpoint_and_resumes_from_it() {
     let dir = temp_dir("local");

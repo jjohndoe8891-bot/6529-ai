@@ -493,6 +493,42 @@ mod tests {
         fs::write(dir.join(format!("{}.txt", "n".repeat(120))), "long name").unwrap();
     }
 
+    #[cfg(unix)]
+    fn checkpoint_size(links: usize) {
+        let root = temp_dir(&format!("links-{links}"));
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("original"), vec![7; 5 << 20]).unwrap();
+        for n in 0..links {
+            fs::hard_link(ws.join("original"), ws.join(n.to_string())).unwrap();
+        }
+        let cp = checkpoint(&ws, &root.join("checkpoints")).unwrap();
+        check(&cp.path).unwrap();
+        let disk = 64 << 20;
+        let ceiling = max_checkpoint_bytes(disk);
+        fs::remove_dir_all(root).unwrap();
+        assert!(cp.bytes <= ceiling, "tar {} bytes exceeds transport ceiling {ceiling}", cp.bytes);
+        assert!(cp.bytes <= disk, "tar {} bytes exceeds disk {disk}", cp.bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_single_name() {
+        checkpoint_size(0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_hard_links() {
+        checkpoint_size(19);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_hard_links_transport() {
+        checkpoint_size(39);
+    }
+
     #[test]
     fn checkpoint_and_restore_round_trip() {
         let root = temp_dir("roundtrip");

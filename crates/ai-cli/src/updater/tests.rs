@@ -90,6 +90,7 @@ struct Fake {
     on_stage: Cell<Option<fn(&Fake)>>,
     on_install: Cell<Option<fn(&Fake)>>,
     on_drain: Cell<Option<fn(&Fake)>>,
+    broken_version: Cell<Option<&'static str>>,
     miss_restored_version: Cell<bool>,
     boot: Cell<&'static str>,
     channel: Cell<Option<&'static str>>,
@@ -137,6 +138,7 @@ impl Fake {
             on_stage: Cell::new(None),
             on_install: Cell::new(None),
             on_drain: Cell::new(None),
+            broken_version: Cell::new(None),
             miss_restored_version: Cell::new(false),
             boot: Cell::new("boot"),
             channel: Cell::new(None),
@@ -341,6 +343,9 @@ impl Sys for Fake {
         &self.data
     }
     fn installed(&self) -> Result<Installed, String> {
+        if self.broken_version.get() == Some(self.installed.borrow().version.as_str()) {
+            return Err("6529-ai --version names no release".into());
+        }
         if self.installs.get() > 0
             && self.installed.borrow().version == self.previous
             && self.miss_restored_version.replace(false)
@@ -1019,6 +1024,42 @@ fn a_deb_requires_a_checked_way_back_unless_the_list_forbids_it_and_intervention
     }
 }
 
+fn retry_failed_dpkg(unpacked: bool) {
+    let f = Fake::enforcing(&format!("dpkg-unpacked-{unpacked}"));
+    let pkg = DebPackage::ALL[0];
+    f.deb.set(Some(pkg));
+    let to = "0.1.0-rc.12.1";
+    let feed = f.offer_debs(10, to, pkg);
+    *f.outcome.borrow_mut() = dpkg_outcome(Some(1), "Errors were encountered while processing the package");
+    f.on_install.set(Some(if unpacked {
+        |f| {
+            f.stopped.set(true);
+            f.set_installed("0.1.0-rc.12.1");
+        }
+    } else {
+        |f| f.stopped.set(true)
+    }));
+    assert!(matches!(run(&f).unwrap(), Ran::Result(Outcome::Failed, _)));
+    assert_eq!(f.installed().unwrap().version, if unpacked { to } else { f.previous });
+    assert!(f.stopped() && way_back_file(&f, &feed, f.previous).is_some());
+    assert_eq!(f.state().tries, 1);
+    *f.outcome.borrow_mut() = RunEnd::Done;
+    f.sleep(900);
+    let second = run(&f).unwrap();
+    assert_eq!(f.installs.get(), 2, "{second:?}, seen={:?}", f.state().seen);
+    assert!(matches!(second, Ran::Result(Outcome::Updated, _)));
+}
+
+#[test]
+fn dpkg_retry_after_unpack() {
+    retry_failed_dpkg(true);
+}
+
+#[test]
+fn dpkg_retry_before_unpack() {
+    retry_failed_dpkg(false);
+}
+
 /// A hard shutdown after dpkg completes can lose an older updater's
 /// post-install copy. Restoring the cache never runs the installer again.
 #[test]
@@ -1131,6 +1172,38 @@ fn a_deb_whose_needs_cant_be_checked_waits() {
     *f.deps_fail.borrow_mut() = None;
     f.sleep(900);
     assert_eq!(run(&f).unwrap(), Ran::Result(Outcome::Updated, "Updated to 0.1.0-rc.12.1.".into()));
+}
+
+fn failed_start(broken: bool) {
+    let f = Fake::enforcing(&format!("failed-start-{broken}"));
+    let to = "0.1.0-rc.12.2";
+    let feed = f.offer(10, to, b"rc32", &SECRET);
+    assert!(!f.healthy.borrow().iter().any(|v| v == to));
+    f.broken_version.set(broken.then_some(to));
+    let first = run(&f);
+    assert_eq!(f.installs.get(), 1);
+    assert!(way_back_file(&f, &feed, f.previous).is_some());
+    f.sleep(900);
+    let second = run(&f);
+    assert!(
+        matches!(first, Ok(Ran::Result(Outcome::RolledBack, _)))
+            || matches!(second, Ok(Ran::Result(Outcome::RolledBack, _))),
+        "{first:?}; {second:?}; {:?}; result={:?}",
+        f.state().phase,
+        f.result()
+    );
+    assert_eq!(f.installed().unwrap().version, f.previous);
+    assert_eq!(f.installs.get(), 1);
+}
+
+#[test]
+fn failed_start_without_version() {
+    failed_start(true);
+}
+
+#[test]
+fn failed_start_with_version() {
+    failed_start(false);
 }
 
 #[test]
