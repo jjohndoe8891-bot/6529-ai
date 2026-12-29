@@ -146,6 +146,11 @@ pub trait Channels: Send + Sync {
     /// only a channel that payer opened; without, a channel of any payer
     /// the source doesn't keep apart.
     fn payer_channel(&self, provider: &B32, payer: Option<&B32>, now_ms: u64) -> Option<(ChainChannel, Progress)>;
+    /// Every such channel, the one to pay on first leading: a request takes
+    /// the first that no stream holds and that covers it.
+    fn payer_channels(&self, provider: &B32, payer: Option<&B32>, now_ms: u64) -> Vec<(ChainChannel, Progress)> {
+        self.payer_channel(provider, payer, now_ms).into_iter().collect()
+    }
     /// Keeps how far the requester got on a channel.
     fn payer_progress(&self, channel_id: &B32, progress: &Progress);
     /// Keeps a close the provider's wallet signed, which the requester's
@@ -399,7 +404,20 @@ impl PayerTabs {
     /// it, while no other stream does; a priced offer gets no tab without
     /// one.
     pub fn take_priced(&self, key: [u8; 32], provider: B32, prices: Prices, payer: Option<&B32>) -> Option<TakenTab> {
-        self.take_in(key, provider, prices, payer, None)
+        self.take_for(key, provider, prices, payer, 0)
+    }
+
+    /// A tab as [`PayerTabs::take_priced`], for a request of at most `n_in`
+    /// input tokens: a chain channel that can't cover them is passed over.
+    pub fn take_for(
+        &self,
+        key: [u8; 32],
+        provider: B32,
+        prices: Prices,
+        payer: Option<&B32>,
+        n_in: u64,
+    ) -> Option<TakenTab> {
+        self.take_in(key, provider, prices, payer, None, n_in)
     }
 
     fn take_in(
@@ -409,12 +427,12 @@ impl PayerTabs {
         prices: Prices,
         payer: Option<&B32>,
         session: Option<Arc<()>>,
+        n_in: u64,
     ) -> Option<TakenTab> {
         if let Some(ch) = self.channels() {
-            if let Some((c, at)) = ch.payer_channel(&provider, payer, crate::now_ms()) {
-                if !lock(&self.busy).insert(c.channel_id) {
-                    return None;
-                }
+            let open = ch.payer_channels(&provider, payer, crate::now_ms());
+            let any = !open.is_empty();
+            for (c, at) in open {
                 let tab = PayerTab::resume(
                     c.channel_id,
                     provider,
@@ -424,7 +442,14 @@ impl PayerTabs {
                     self.signer.clone(),
                     &at,
                 );
+                if !tab.fits(n_in) || !lock(&self.busy).insert(c.channel_id) {
+                    continue;
+                }
                 return Some(TakenTab { tab, key, session: None, chain: Some(ch) });
+            }
+            // Channels are open, and none can take this request now.
+            if any {
+                return None;
             }
         }
         if !prices.is_free() {
@@ -513,8 +538,9 @@ impl PayerTabs {
         prices: Prices,
         payer: Option<&B32>,
         session: Arc<()>,
+        n_in: u64,
     ) -> Option<TabUse<'_>> {
-        self.take_in(key, provider, prices, payer, Some(session)).map(|t| TabUse {
+        self.take_in(key, provider, prices, payer, Some(session), n_in).map(|t| TabUse {
             tabs: self,
             taken: Some(t),
             chained: false,
@@ -919,7 +945,7 @@ mod tests {
         let provider = ProviderTabs::new(NET);
         let peer = crate::host::PeerState::default();
         let other_link = peer.free_tabs.clone();
-        let take = |link| payer.use_connected([1; 32], PROVIDER, PRICES, None, link).unwrap();
+        let take = |link| payer.use_connected([1; 32], PROVIDER, PRICES, None, link, 0).unwrap();
         let mut first = take(peer.free_tabs.clone());
         let t = first.tab().unwrap();
         let id = t.channel_id();
@@ -964,7 +990,7 @@ mod tests {
     #[test]
     fn a_reconnect_counts_active_tabs_but_never_reuses_their_late_returns() {
         let payer = PayerTabs::new(PaySigner::from_secret([3; 32]), NET);
-        let take = |link| payer.use_connected([1; 32], PROVIDER, PRICES, None, link);
+        let take = |link| payer.use_connected([1; 32], PROVIDER, PRICES, None, link, 0);
         let old = Arc::new(());
         let next = Arc::new(());
         let mut running: Vec<_> = (0..MAX_TABS_EACH).map(|_| take(old.clone()).unwrap()).collect();
@@ -1111,6 +1137,53 @@ mod tests {
         let e =
             ProviderTabs::new(NET).open_on(&dated_now, PROVIDER, real - 34 * h, Some(served), prices).err().unwrap();
         assert!(e.starts_with(DATED_AHEAD), "{e}");
+    }
+
+    #[test]
+    fn a_connected_request_passes_over_a_channel_that_cant_cover_it() {
+        struct Two(PayKey);
+        impl Channels for Two {
+            fn payer_channel(&self, _: &B32, _: Option<&B32>, _: u64) -> Option<(ChainChannel, Progress)> {
+                None
+            }
+            fn payer_channels(&self, _: &B32, _: Option<&B32>, _: u64) -> Vec<(ChainChannel, Progress)> {
+                [(1u8, 1_000u128), (2, 1_000_000)]
+                    .map(|(id, deposited)| {
+                        let channel = ChainChannel {
+                            network_id: NET,
+                            channel_id: [id; 32],
+                            payer: [0; 32],
+                            provider: PROVIDER,
+                            deposited,
+                            paid: 0,
+                            key: self.0,
+                            expires_at: u64::MAX,
+                            settle_at: u64::MAX,
+                        };
+                        (channel, Progress { authorized: 700, charged: 700, ..Progress::default() })
+                    })
+                    .into()
+            }
+            fn payer_progress(&self, _: &B32, _: &Progress) {}
+            fn payer_close(&self, _: &AiChannelClose, _: &[u8]) {}
+            fn provider_channel<'a>(&'a self, _: &'a B32) -> BoxFuture<'a, Option<ServedChannel>> {
+                Box::pin(async { None })
+            }
+            fn provider_progress(&self, _: &B32, _: &Progress, _: Option<&SignedVoucher>) {}
+            fn provider_close(&self, _: &AiChannelClose) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let signer = PaySigner::from_secret([3; 32]);
+        let payer = PayerTabs::new(signer.clone(), NET);
+        payer.set_channels(Some(Arc::new(Two(signer.pay_key()))));
+        let prices = Prices { in_per_m: 1_000_000, out_per_m: 1_000_000 };
+        let id = |n_in| {
+            let mut u = payer.use_connected([1; 32], PROVIDER, prices, None, Arc::new(()), n_in)?;
+            Some(u.tab()?.channel_id()[0])
+        };
+        assert_eq!(id(10), Some(1), "700 + 10 + 256 fits 1,000");
+        assert_eq!(id(100), Some(2), "700 + 100 + 256 doesn't");
     }
 
     #[test]

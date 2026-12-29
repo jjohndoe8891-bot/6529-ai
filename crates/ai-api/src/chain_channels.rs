@@ -544,12 +544,15 @@ impl Channels for ChainDesk {
     }
 
     fn payer_channel(&self, provider: &B32, payer: Option<&B32>, now_ms: u64) -> Option<(ChainChannel, Progress)> {
+        self.payer_channels(provider, payer, now_ms).into_iter().next()
+    }
+
+    fn payer_channels(&self, provider: &B32, payer: Option<&B32>, now_ms: u64) -> Vec<(ChainChannel, Progress)> {
         // The end date is the chain's, so it counts on the chain's clock
         // when the config says so.
         let now_ms = if self.settings().clock == crate::chain::ChainClock::Chain { self.chain_now() } else { now_ms };
         let end_margin = self.end_margin();
-        let network_id = self.chain_network()?;
-        let key = self.pay_key()?;
+        let (Some(network_id), Some(key)) = (self.chain_network(), self.pay_key()) else { return Vec::new() };
         let st = self.channels.stored();
         // A champion's channel pays only for the champion's requests, and
         // the champion's requests only on its own channels.
@@ -558,25 +561,28 @@ impl Channels for ChainDesk {
             (Ok(a), None) => !self.kept_apart(&a),
             (Err(_), _) => false,
         };
-        let p = st.paying.iter().find(|p| {
+        let open = st.paying.iter().filter(|p| {
             p.state == "open"
                 && payer_fits(p)
                 && Address::parse(&p.provider).is_ok_and(|a| word(&a) == *provider)
                 && now_ms.saturating_add(end_margin) < p.expires_at
                 && p.progress.progress().authorized < amount(&p.deposited)
-        })?;
-        let channel = ChainChannel {
-            network_id,
-            channel_id: p32(&p.channel_id),
-            payer: Address::parse(&p.payer).map(|a| word(&a)).unwrap_or([0; 32]),
-            provider: *provider,
-            deposited: amount(&p.deposited),
-            paid: amount(&p.paid),
-            key,
-            expires_at: p.expires_at,
-            settle_at: p.settle_at,
-        };
-        Some((channel, p.progress.progress()))
+        });
+        open.map(|p| {
+            let channel = ChainChannel {
+                network_id,
+                channel_id: p32(&p.channel_id),
+                payer: Address::parse(&p.payer).map(|a| word(&a)).unwrap_or([0; 32]),
+                provider: *provider,
+                deposited: amount(&p.deposited),
+                paid: amount(&p.paid),
+                key,
+                expires_at: p.expires_at,
+                settle_at: p.settle_at,
+            };
+            (channel, p.progress.progress())
+        })
+        .collect()
     }
 
     fn payer_progress(&self, channel_id: &B32, progress: &Progress) {
@@ -1187,6 +1193,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A buyer with two open channels to one provider, at 1 unit a token.
+    /// Each row is (ID, deposit, authorized and charged so far).
+    fn two_channel_buyer(name: &str, rows: &[(u8, u128, u128)]) -> (PathBuf, ai_net::tabs::PayerTabs) {
+        let dir = std::env::temp_dir().join(format!("ai-api-channels-two-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let desk = desk_in(Some(dir.clone()), crate::chain::ChainClock::Computer);
+        desk.channels.change(|s| {
+            for &(id, deposited, used) in rows {
+                s.paying.push(Paying {
+                    channel_id: h32(&[id; 32]),
+                    open_tx: h32(&[id; 32]),
+                    provider: Address([3; 20]).to_string(),
+                    payer: Address([4; 20]).to_string(),
+                    deposited: deposited.to_string(),
+                    paid: "0".into(),
+                    expires_at: u64::MAX,
+                    settle_at: u64::MAX,
+                    state: "open".into(),
+                    problem: None,
+                    progress: ProgressFile {
+                        authorized: used.to_string(),
+                        charged: used.to_string(),
+                        seq: 1,
+                        last_receipt: h32(&[0; 32]),
+                    },
+                    close: None,
+                    close_tx: None,
+                })
+            }
+        });
+        let signer = ai_net::tabs::pay_signer(Some(&dir)).unwrap();
+        let tabs = ai_net::tabs::PayerTabs::new(signer, NET);
+        tabs.set_channels(Some(desk as Arc<dyn Channels>));
+        (dir, tabs)
+    }
+
+    /// A request of `n_in` input tokens: the tab, when it got a voucher.
+    fn request_of(tabs: &ai_net::tabs::PayerTabs, n_in: u64) -> Option<ai_net::tabs::TakenTab> {
+        let provider = Address([3; 20]);
+        let prices = ai_pay::tab::Prices { in_per_m: 1_000_000, out_per_m: 1_000_000 };
+        let mut t = tabs.take_for([1; 32], word(&provider), prices, None, n_in)?;
+        t.open(n_in, 1).ok()?;
+        Some(t)
+    }
+
+    #[test]
+    fn a_channel_too_spent_for_a_request_leaves_it_to_the_next() {
+        let big = 1_000_000;
+        let paid_on = |name: &str, rows: &[(u8, u128, u128)]| {
+            let (dir, tabs) = two_channel_buyer(name, rows);
+            let id = request_of(&tabs, 100).map(|t| t.channel_id()[0]);
+            let _ = std::fs::remove_dir_all(&dir);
+            id
+        };
+        assert_eq!(paid_on("alone", &[(2, big, 0)]), Some(2), "control: the new channel alone");
+        assert_eq!(paid_on("room", &[(1, big, 0), (2, big, 0)]), Some(1), "control: the older channel pays first");
+        // 50 left: not even the credit window fits. 300 left: the credit
+        // window fits, the request's input with it doesn't.
+        let spent = paid_on("spent", &[(1, 1000, 950), (2, big, 0)]);
+        let short = paid_on("short", &[(1, 1000, 700), (2, big, 0)]);
+        assert_eq!((spent, short), (Some(2), Some(2)), "(50 left, 300 left)");
+    }
+
+    #[test]
+    fn a_busy_channel_leaves_a_second_request_to_the_next() {
+        let (dir, tabs) = two_channel_buyer("busy", &[(1, 1_000_000, 0), (2, 1_000_000, 0)]);
+        let first = request_of(&tabs, 100).expect("the first request");
+        assert_eq!(first.channel_id()[0], 1);
+        assert_eq!(request_of(&tabs, 100).map(|t| t.channel_id()[0]), Some(2), "a second request at the same time");
+        tabs.give_back(first, false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

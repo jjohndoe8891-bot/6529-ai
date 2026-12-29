@@ -699,7 +699,7 @@ async fn attempt(
         // If the peer reconnected while opening the stream, neither
         // session can safely reuse this stream's free tab.
         let link = before.filter(|a| session().is_some_and(|b| Arc::ptr_eq(a, &b))).unwrap_or_default();
-        inner.receipts.payer.use_connected(cand.key, provider_word, prices, payer, link)
+        inner.receipts.payer.use_connected(cand.key, provider_word, prices, payer, link, n_in_bound)
     } else {
         None
     };

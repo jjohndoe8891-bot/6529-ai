@@ -4961,7 +4961,9 @@ a channel of the chain (3.5):
 - a requester whose wallet opened a channel to the provider's account
   pays on it. The tab's ID is the channel's, and its vouchers are signed
   for the chain's NETWORK_ID at the offer's prices, one stream at a
-  time. Their totals carry over between requests and restarts. A
+  time. With more than one channel open, a request pays on the oldest
+  that no stream holds and whose deposit covers it. Their totals carry
+  over between requests and restarts. A
   voucher's `issuedAt` is the newest block time the requester's last
   status read gave, or "now" on its `[chain] clock` if earlier. The
   provider can then claim it from the next block on. Without a channel,
