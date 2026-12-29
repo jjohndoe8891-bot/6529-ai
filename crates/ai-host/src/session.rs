@@ -395,9 +395,6 @@ impl Session {
                 self.state = SessionState::Running;
                 Ok(info)
             }
-            // No request reached the helper. A failed status call during the
-            // same outage would tell us nothing about the generation.
-            Err(e @ HostError::WakeNotSent(_)) => Err(e),
             Err(e) => {
                 if !matches!(self.backend.status(&self.spec.id).await, Ok(GuestStatus::Asleep)) {
                     self.state = SessionState::Failed;

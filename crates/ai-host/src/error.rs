@@ -23,8 +23,6 @@ pub enum HostError {
     },
     Timeout(String),
     Io(io::Error),
-    /// Connecting to the helper failed before any wake request could be sent.
-    WakeNotSent(io::Error),
     /// The Firecracker API or the guest agent answered something unexpected.
     Protocol(String),
 }
@@ -40,7 +38,7 @@ impl fmt::Display for HostError {
                 write!(f, "`{command}` failed with {code:?}: {}", stderr.trim())
             }
             HostError::Timeout(what) => write!(f, "timed out: {what}"),
-            HostError::Io(e) | HostError::WakeNotSent(e) => write!(f, "{e}"),
+            HostError::Io(e) => write!(f, "{e}"),
             HostError::Protocol(why) => write!(f, "protocol error: {why}"),
         }
     }

@@ -5,12 +5,6 @@ set -e
 case "$1" in
   remove | upgrade | deconfigure)
     if [ -d /run/systemd/system ]; then
-      # Only undo our own stop if dpkg restores this package on abort.
-      mark=/run/6529-ai-restart-on-abort
-      rm -f "$mark"
-      if [ "$1" = upgrade ] && systemctl is-active --quiet 6529-ai.service; then
-        touch "$mark"
-      fi
       systemctl stop 6529-ai.service >/dev/null 2>&1 || true
       if [ "$1" != upgrade ]; then
         systemctl disable 6529-ai.service >/dev/null 2>&1 || true

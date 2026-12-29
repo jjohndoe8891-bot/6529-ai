@@ -179,7 +179,7 @@ impl From<&HostError> for WireError {
             HostError::UnknownSession(id) => ("unknown_session", id.clone(), None, None),
             HostError::Command { command, code, stderr } => ("command", stderr.clone(), Some(command.clone()), *code),
             HostError::Timeout(m) => ("timeout", m.clone(), None, None),
-            HostError::Io(e) | HostError::WakeNotSent(e) => ("io", e.to_string(), None, None),
+            HostError::Io(e) => ("io", e.to_string(), None, None),
             HostError::WrongState { .. } | HostError::Protocol(_) => ("protocol", e.to_string(), None, None),
         };
         WireError { kind: kind.into(), message, command, code }
@@ -1346,10 +1346,7 @@ impl HelperClient {
         req: &Request,
         send: Option<&mut (dyn AsyncRead + Unpin + Send)>,
     ) -> Result<(Value, u64, BufReader<Box<dyn Duplex>>), HostError> {
-        let mut stream = self.connector.connect().await.map_err(|e| match req {
-            Request::Wake { .. } => HostError::WakeNotSent(e),
-            _ => HostError::Io(e),
-        })?;
+        let mut stream = self.connector.connect().await?;
         write_line(&mut stream, req).await?;
         if let Some(src) = send {
             if let Err(e) = tokio::io::copy(src, &mut stream).await {

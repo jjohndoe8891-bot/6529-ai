@@ -639,16 +639,12 @@ pub async fn send_body(
     let sig = w.sign(&prepared.tx_id)?;
     let signed = prepared.signed(&c.address, &sig)?;
     // Counted before it goes: a submit whose answer is lost may still land.
-    d.reserve_nonce(&prepared, || {
-        if capped.is_some() {
-            c.count_spent(amount.saturating_add(max_fee), now)?;
-        }
-        Ok(())
-    })?;
+    if capped.is_some() {
+        c.count_spent(amount.saturating_add(max_fee), now)?;
+    }
     d.note_body(op, &prepared.tx.body, &c.address, &prepared.tx_id, false);
     let id = api.submit(&signed).await.map_err(|e| {
         if let ai_chain::api::ApiError::Refused { .. } = e {
-            d.release_refused(&prepared.tx_id, &e);
             d.note_refused(&prepared.tx_id, &e.to_string());
         }
         e.to_string()

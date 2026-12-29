@@ -409,9 +409,7 @@ impl Config {
     pub fn load_for(path: &Path, os: Os) -> Result<Config, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut cfg = Config::parse_for(&text, os).map_err(|e| format!("{}: {e}", path.display()))?;
-        // Engines change their working directory before opening these paths.
-        let absolute = std::path::absolute(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
-        let dir = absolute.parent().unwrap_or(&absolute);
+        let dir = path.parent().unwrap_or(Path::new("."));
         let resolve = |p: &mut PathBuf| {
             if p.is_relative() {
                 *p = dir.join(&*p);

@@ -184,9 +184,6 @@ pub struct ChainDesk {
     /// The providers list as [`ChainDesk::changed`] last announced it.
     announced: Mutex<Result<Vec<ProviderEntry>, String>>,
     drafts: Mutex<Vec<Pending>>,
-    // Lane zero only. The draft's nonce ignores the pool. Keep even a
-    // lost submit until the transaction can no longer land.
-    sent: Mutex<Vec<(ai_chain::tx::TxHeader, B32)>>,
     /// The wallet this computer keeps, and what it is doing.
     pub(crate) wallet: crate::chain_wallet::WalletDesk,
     /// The payment channels this computer opened and those that pay it.
@@ -221,40 +218,8 @@ impl ChainDesk {
             changed: watch::channel(0).0,
             announced: Mutex::new(Ok(Vec::new())),
             drafts: Mutex::new(Vec::new()),
-            sent: Mutex::new(Vec::new()),
             kept_apart: Mutex::new(BTreeSet::new()),
         })
-    }
-
-    // Do not advance the nonce ourselves: a lost or refused predecessor
-    // would leave a gap. Reject a conflicting send before spending a cap.
-    pub(crate) fn reserve_nonce(&self, p: &Prepared, count: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-        let finalized = lock(&self.snap).finalized.as_ref().map_or(0, |r| r.time_ms);
-        let h = &p.tx.header;
-        let mut sent = lock(&self.sent);
-        sent.retain(|(old, _)| old.expires_at > finalized);
-        if let Some((_, id)) =
-            sent.iter().find(|(old, _)| old.principal == h.principal && old.key_id == h.key_id && old.nonce == h.nonce)
-        {
-            return Err(format!(
-                "nonce {} already sent in {}; check it and draft again after inclusion",
-                h.nonce,
-                hx(id)
-            ));
-        }
-        count()?;
-        sent.push((h.clone(), p.tx_id));
-        Ok(())
-    }
-
-    pub(crate) fn release_refused(&self, id: &B32, e: &ai_chain::api::ApiError) {
-        // Only a definitive negative answer releases the slot. A timeout
-        // after relay (504), for instance, says nothing about inclusion.
-        if let ai_chain::api::ApiError::Refused { status: 400 | 422 | 503, code, .. } = e {
-            if code != "not_json" && code != "unknown" {
-                lock(&self.sent).retain(|(_, sent)| sent != id);
-            }
-        }
     }
 
     pub(crate) fn api(&self) -> ChainApi {
@@ -1414,26 +1379,27 @@ pub(crate) async fn submit(req: Request<Incoming>, ctx: &Ctx) -> Reply {
     let b: SubmitBody = serde_json::from_slice(&raw).map_err(|e| bad_request(format!("bad submit request: {e}")))?;
     let id = hex::decode_fixed::<32>(&b.tx_id).map_err(|e| bad_request(format!("txId: {e}")))?;
     let sig = ai_keys::grant::parse_signature(&b.signature).map_err(|e| bad_request(e.msg().to_string()))?;
-    let (signed, op, account, prepared) = {
+    let (signed, op, account) = {
         let drafts = lock(&d.drafts);
         let p = drafts
             .iter()
             .find(|p| p.prepared.tx_id == id)
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "no_draft", "no draft here has that txId; draft it again"))?;
-        (p.prepared.signed(&p.account, &sig).map_err(bad_request)?, p.op, p.account, p.prepared.clone())
+        (p.prepared.signed(&p.account, &sig).map_err(bad_request)?, p.op, p.account)
     };
     // An opening an outside wallet signed is followed as the wallet's own:
     // noted before it goes out.
-    if matches!(prepared.tx.body, Body::ChannelOpen { .. }) {
-        open_still_fresh(&prepared.tx.body, d.chain_now_fresh().await.map_err(unreachable)?).map_err(refuse)?;
+    let body = lock(&d.drafts).iter().find(|p| p.prepared.tx_id == id).map(|p| p.prepared.tx.body.clone());
+    if let Some(b) = &body {
+        if matches!(b, Body::ChannelOpen { .. }) {
+            open_still_fresh(b, d.chain_now_fresh().await.map_err(unreachable)?).map_err(refuse)?;
+        }
+        d.note_body(op, b, &account, &id, false);
     }
-    d.reserve_nonce(&prepared, || Ok(())).map_err(refuse)?;
-    d.note_body(op, &prepared.tx.body, &account, &id, false);
     let sent = match d.api().submit(&signed).await {
         Ok(s) => s,
         Err(e) => {
             if let ai_chain::api::ApiError::Refused { .. } = e {
-                d.release_refused(&id, &e);
                 d.note_refused(&id, &e.to_string());
             }
             return Err(refuse(e.to_string()));
@@ -1442,7 +1408,9 @@ pub(crate) async fn submit(req: Request<Incoming>, ctx: &Ctx) -> Reply {
     if sent != id {
         return Err(refuse("the node took the transaction under another txId"));
     }
-    d.note_body(op, &prepared.tx.body, &account, &id, true);
+    if let Some(b) = &body {
+        d.note_body(op, b, &account, &id, true);
+    }
     lock(&d.drafts).retain(|p| p.prepared.tx_id != id);
     log::info!("chain: sent {op} for {account}, txId {}", hx(&id));
     Ok(json(StatusCode::OK, &json!({ "op": op, "txId": hx(&id) })))

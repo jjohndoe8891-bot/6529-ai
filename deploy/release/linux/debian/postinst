@@ -3,18 +3,6 @@
 # Older versions use the mark's presence alone to preserve the operator's
 # choice. Keep it even after a partial activation (docs/updates.md, 8.3).
 set -e
-# On an unpack failure dpkg calls the old postinst, not setup.sh.
-restart=/run/6529-ai-restart-on-abort
-if [ "$1" = abort-upgrade ]; then
-  if [ -f "$restart" ]; then
-    rm -f "$restart"
-    systemctl start 6529-ai.service || echo '6529 AI: could not restart the service after aborting the upgrade.' >&2
-  fi
-  exit 0
-fi
-if [ "$1" = configure ]; then
-  rm -f "$restart"
-fi
 . /usr/share/debconf/confmodule
 if [ "$1" = configure ]; then
   db_get 6529-ai/placement || RET=alone
