@@ -50,6 +50,57 @@ class LinuxPackage(unittest.TestCase):
             self.assertEqual(binary.stat().st_mode & 0o777, 0o700)
             self.assertEqual(info.stat().st_mode & 0o777, 0o600)
 
+    def check_vllm(self, mask, cached=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pins = root / "pins.tsv"
+            pins.write_text("name\tversion\tarch\n" + f"vllm\t1.0\t{platform.machine()}\n", encoding="utf-8")
+
+            def stub(name, body):
+                path = root / name
+                path.write_text("#!/bin/sh\nset -eu\n" + body + "\n", encoding="utf-8")
+                path.chmod(0o755)
+
+            # Use real venv directory creation, but never install wheels.
+            stub("nvidia-smi", "echo 580")
+            for name in ("systemctl", "cc", "c++"):
+                stub(name, "exit 1")
+            stub("builder", '''[ "$2" = -m ] || exit 0
+python3 -I -m venv --without-pip "$4"
+rm "$4/bin/python"
+cp "$APP/fake-pip" "$4/bin/python"''')
+            stub("fake-pip", r'''printf '#!/bin/sh\necho 1.0\n' > "$APP/vllm/bin/vllm"
+chmod ugo+x "$APP/vllm/bin/vllm"
+echo module > "$APP/vllm/module.py"''')
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "APP": tmp, "PINS": str(pins),
+                   "NO_ROOT": "1", "CONF": "", "PYTHON": str(root / "builder")}
+
+            def install():
+                return subprocess.run(
+                    ["/bin/sh", ROOT / "deploy/release/linux/vllm-install.sh"], env=env,
+                    cwd=root, umask=mask, capture_output=True, text=True, check=True,
+                ).stdout
+
+            venv = root / "vllm"
+            self.assertIn("is ready", install())
+            if cached:
+                venv.chmod(0o700)
+                (venv / "module.py").chmod(0o600)
+                self.assertIn("same wheels", install())
+            for path, mode in ((".", 0o755), ("bin", 0o755), ("bin/vllm", 0o755), ("module.py", 0o644)):
+                self.assertEqual(oct((venv / path).stat().st_mode & 0o777), oct(mode), path)
+
+    def test_vllm_normal_umask(self):
+        self.check_vllm(0o022)
+
+    def test_vllm_private_umask(self):
+        for mask in (0o027, 0o077):
+            with self.subTest(umask=oct(mask)):
+                self.check_vllm(mask)
+
+    def test_vllm_cached_private_umask(self):
+        self.check_vllm(0o022, cached=True)
+
     def test_updater_enable_is_verified_and_never_retried_on_upgrade(self):
         # Execute the package script with a private filesystem, debconf,
         # service setup, and systemctl. Never call the host's service manager.
