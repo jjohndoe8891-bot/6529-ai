@@ -161,10 +161,6 @@ impl Runner for ProcessRunner {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()?;
-            if let Some(mut input) = child.stdin.take() {
-                input.write_all(stdin).await?;
-                drop(input);
-            }
             // Read both pipes on the side and wait for the process itself.
             // A command can leave a daemon holding our pipes after it exits,
             // as `runsc create` does with its sandbox, so waiting for the
@@ -178,11 +174,19 @@ impl Runner for ProcessRunner {
             .into_iter()
             .flatten()
             .collect();
+            // Drain output while feeding stdin, and count both a blocked
+            // write and the wait for exit against the same deadline.
+            let run = async {
+                if let Some(mut input) = child.stdin.take() {
+                    input.write_all(stdin).await?;
+                }
+                child.wait().await
+            };
             let status = match timeout {
-                Some(t) => tokio::time::timeout(t, child.wait())
+                Some(t) => tokio::time::timeout(t, run)
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, cmd.shell_line()))??,
-                None => child.wait().await?,
+                None => run.await?,
             };
             let mut notes = String::new();
             for (pipe, mut reader) in readers {
@@ -442,6 +446,41 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    async fn run_with_input(size: usize, sleep: bool) {
+        let input = vec![42; size];
+        let cmd = if sleep { HostCommand::new("sleep", ["30"]) } else { HostCommand::new("cat", ["-"]) };
+        let runner = ProcessRunner::default();
+        let run = runner.run(&cmd, &input, sleep.then_some(Duration::from_secs(1)));
+        let result = tokio::time::timeout(Duration::from_secs(10), run).await.expect("outer deadline elapsed");
+        if sleep {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        } else {
+            let output = result.unwrap();
+            assert!(output.success());
+            assert!(output.stdout == input);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_small_control() {
+        run_with_input(1024, false).await;
+        run_with_input(1024, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_large_echo() {
+        run_with_input(1 << 20, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_large_timeout() {
+        run_with_input(1 << 20, true).await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_daemon_holding_the_pipes_does_not_hold_the_command() {

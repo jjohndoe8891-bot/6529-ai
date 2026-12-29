@@ -324,12 +324,13 @@ impl EntryRules {
             return Ok(false);
         }
         let name = path.display();
-        if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+        // append_file writes a regular file with holes as GNU sparse.
+        // Keep the holes on restore, as the logical size can exceed the volume.
+        if !(kind.is_file() || kind == tar::EntryType::GNUSparse || kind.is_dir() || kind.is_symlink()) {
             let what = match kind {
                 tar::EntryType::Link => "a hard link".to_string(),
                 tar::EntryType::Char | tar::EntryType::Block => "a device".to_string(),
                 tar::EntryType::Fifo => "a pipe".to_string(),
-                tar::EntryType::GNUSparse => "a sparse file".to_string(),
                 other => format!("of tar type {:?}", other.as_byte() as char),
             };
             return Err(refuse(format!(
@@ -491,6 +492,38 @@ mod tests {
         fs::write(dir.join("src/deep/data.bin"), vec![7u8; 100_000]).unwrap();
         fs::create_dir_all(dir.join("empty")).unwrap();
         fs::write(dir.join(format!("{}.txt", "n".repeat(120))), "long name").unwrap();
+    }
+
+    fn round_trip_zeros(hole: bool) {
+        let root = temp_dir(if hole { "hole" } else { "dense" });
+        let ws = root.join("ws");
+        fs::create_dir(&ws).unwrap();
+        let zeros = vec![0u8; 1 << 20];
+        let file = ws.join("zeros");
+        if hole {
+            File::create(file).unwrap().set_len(zeros.len() as u64).unwrap();
+        } else {
+            fs::write(file, &zeros).unwrap();
+        }
+        let cp = checkpoint(&ws, &root.join("checkpoints")).unwrap();
+        let back = root.join("back");
+        let checked = check(&cp.path);
+        let restored = restore(&cp.path, &back, false);
+        assert!(checked.is_ok() && restored.is_ok(), "{} bytes: {checked:?}, {restored:?}", cp.bytes);
+        let bytes = fs::read(back.join("zeros")).unwrap();
+        assert_eq!(bytes.len(), zeros.len());
+        assert!(bytes == zeros);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_round_trips_a_hole() {
+        round_trip_zeros(true);
+    }
+
+    #[test]
+    fn checkpoint_round_trips_written_zeros() {
+        round_trip_zeros(false);
     }
 
     #[test]

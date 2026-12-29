@@ -25,9 +25,17 @@ pub const PIPE_DRAIN: Duration = Duration::from_secs(2);
 /// A connection the agent reads from on one thread and writes to on others.
 pub trait Stream: Read + Write + Send + Sized + 'static {
     fn try_clone(&self) -> io::Result<Self>;
+    /// Watch the host for hang-up while the command's input pipe is full.
+    #[cfg(target_os = "linux")]
+    fn poll_fd(&self) -> std::os::fd::BorrowedFd<'_>;
 }
 
 impl Stream for std::net::TcpStream {
+    #[cfg(target_os = "linux")]
+    fn poll_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(self)
+    }
+
     fn try_clone(&self) -> io::Result<Self> {
         std::net::TcpStream::try_clone(self)
     }
@@ -373,6 +381,34 @@ fn drain_stdin<R: Read>(r: &mut R) {
     }
 }
 
+// A closed pipe ends stdin, but a closed connection ends the command.
+// Keep at most one frame in hand, even if the command never reads.
+fn forward_stdin(_host: &impl Stream, stdin: &mut Option<std::process::ChildStdin>, mut data: &[u8]) -> io::Result<()> {
+    let Some(pipe) = stdin else { return Ok(()) };
+    while !data.is_empty() {
+        match pipe.write(data) {
+            Ok(0) => break,
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            #[cfg(target_os = "linux")]
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                use rustix::event::{poll, PollFd, PollFlags};
+                let mut fds =
+                    [PollFd::from_borrowed_fd(_host.poll_fd(), PollFlags::RDHUP), PollFd::new(&*pipe, PollFlags::OUT)];
+                rustix::io::retry_on_intr(|| poll(&mut fds, None))?;
+                if !fds[0].revents().is_empty() {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !data.is_empty() {
+        *stdin = None;
+    }
+    Ok(())
+}
+
 fn run<S: Stream>(req: AgentRequest, mut reader: S, out: Sender<S>, guest: Arc<dyn Guest>) -> io::Result<()> {
     if req.argv.is_empty() {
         let _ = out.send(STDERR, b"ai6529-init: the request names no command\n");
@@ -398,14 +434,22 @@ fn run<S: Stream>(req: AgentRequest, mut reader: S, out: Sender<S>, guest: Arc<d
     // Stdin, then a watch on the connection: a host that hangs up before
     // the command ends, as on a timeout, gets the command killed.
     let mut stdin = child.stdin.take();
+    #[cfg(target_os = "linux")]
+    if let Some(pipe) = &stdin {
+        if let Err(e) = rustix::io::ioctl_fionbio(pipe, true) {
+            guest.kill_group(pid);
+            let _ = child.wait();
+            return Err(e.into());
+        }
+    }
     {
         let (done, guest) = (done.clone(), guest.clone());
         thread::spawn(move || {
             loop {
                 match read_frame(&mut reader) {
                     Ok(Some((STDIN, data))) => {
-                        if stdin.as_mut().is_some_and(|s| s.write_all(&data).is_err()) {
-                            stdin = None;
+                        if forward_stdin(&reader, &mut stdin, &data).is_err() {
+                            break;
                         }
                     }
                     Ok(Some((STDIN_END, _))) => stdin = None,
@@ -799,13 +843,39 @@ mod tests {
         std::thread::sleep(Duration::from_secs(5));
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_gets_all_stdin_across_partial_writes() {
+        let guest = Arc::new(FakeGuest::default());
+        let addr = agent_on_loopback(guest.clone());
+        let data: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
+        let cat = request(&["cat"]);
+        let (r, out) = tokio::time::timeout(Duration::from_secs(10), host_run(addr, &cat, &data)).await.unwrap();
+        assert_eq!(r.code, Some(0));
+        assert!(out == data);
+        assert!(guest.killed.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn a_host_that_hangs_up_gets_the_command_killed() {
+        hang_up(0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_that_hangs_up_with_blocked_stdin_gets_the_command_killed() {
+        hang_up(4);
+    }
+
+    fn hang_up(frames: usize) {
         let guest = Arc::new(FakeGuest::default());
         let addr = agent_on_loopback(guest.clone());
         let mut host = TcpStream::connect(addr).unwrap();
         let sleeper = request(&[&me(), "--ignored", "--exact", "serve::tests::helper_that_sleeps"]);
         crate::frames::write_frame(&mut host, REQUEST, &serde_json::to_vec(&sleeper).unwrap()).unwrap();
+        for _ in 0..frames {
+            crate::frames::write_frame(&mut host, STDIN, &[0; 64 * 1024]).unwrap();
+        }
         drop(host);
         let start = Instant::now();
         while guest.killed.lock().unwrap().is_empty() {

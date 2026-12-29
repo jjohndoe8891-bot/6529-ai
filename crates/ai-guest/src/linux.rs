@@ -385,6 +385,10 @@ impl io::Write for Vsock {
 }
 
 impl Stream for Vsock {
+    fn poll_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.0)
+    }
+
     fn try_clone(&self) -> io::Result<Self> {
         self.0.try_clone().map(Vsock)
     }
