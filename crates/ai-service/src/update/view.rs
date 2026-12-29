@@ -318,6 +318,16 @@ fn path_of(s: &Snapshot, feed: &Feed, a: &Assessment) -> Path {
     Path::Auto
 }
 
+fn saved_failure<'a>(s: &'a Snapshot, a: &Assessment) -> Option<&'a str> {
+    let r = s.auto_rec.as_ref()?;
+    let latest = a.latest.as_ref()?;
+    let file = latest.file(s.file_name.as_deref()?)?;
+    if r.version != latest.version || r.sha256 != file.sha256 {
+        return None;
+    }
+    r.failed.as_deref()
+}
+
 /// The lines while automatic updates bring release `l`.
 fn auto_lines(s: &Snapshot, a: &Assessment, l: &str, v: &mut UpdateView) {
     let status = s.status.as_ref();
@@ -363,7 +373,10 @@ fn auto_lines(s: &Snapshot, a: &Assessment, l: &str, v: &mut UpdateView) {
         v.headline = words::downloading(version, *done, *size, left);
     } else if s.now_asked {
         v.headline = words::downloading(l, 0, v.file.as_ref().map_or(0, |f| f.size), None);
-    } else if let Dl::Failed { why, .. } = &s.dl {
+    } else if let Some(why) = match &s.dl {
+        Dl::Failed { version, why, .. } if version == l => Some(why.as_str()),
+        _ => saved_failure(s, a),
+    } {
         v.headline = words::available(l);
         v.tone = "warning".into();
         // A file that didn't match twice isn't fetched again by itself.
@@ -423,6 +436,7 @@ fn auto_view(s: &Snapshot, a: &Assessment, path: &Path) -> AutoView {
                 }
                 _ if s.now_asked => "DOWNLOADING".into(),
                 _ if s.ready_version.as_deref() == Some(l) => "READY".into(),
+                _ if saved_failure(s, a).is_some() => "IDLE".into(),
                 _ => {
                     out.download_at =
                         s.auto_rec.as_ref().filter(|r| r.version == l).map(|r| r.download_at.max(r.retry_at));
@@ -595,6 +609,39 @@ pub(crate) mod tests {
         assert_eq!((v.headline.as_str(), v.auto.unwrap().state.as_str()), ("Installing 0.1.0-rc.4.", "INSTALLING"));
         s.status.as_mut().unwrap().phase = "watching".into();
         assert!(render(&s).headline.starts_with("Checking that 0.1.0-rc.4 runs properly."));
+    }
+
+    fn terminal_download(restart: bool) {
+        let mut s = snap();
+        newer(&mut s);
+        let version = "0.1.0-rc.4".to_string();
+        let why = "package didn't match the list twice".to_string();
+        s.auto_rec = Some(AutoRecord {
+            version: version.clone(),
+            sha256: "ab".repeat(32),
+            download_at: s.now - 90,
+            failed: Some(why.clone()),
+            ..Default::default()
+        });
+        if !restart {
+            s.dl = Dl::Failed { version, why: why.clone() };
+        }
+        let v = render(&s);
+        assert!(v.details.iter().any(|d| d.contains(&why)), "{}", v.headline);
+        assert!(v.buttons.iter().any(|b| b == "Try again"));
+        if restart {
+            let auto = v.auto.unwrap();
+            assert_eq!(auto.state, "IDLE");
+            assert_eq!(auto.download_at, None);
+        }
+    }
+    #[test]
+    fn c5_live_control() {
+        terminal_download(false);
+    }
+    #[test]
+    fn c5_restart() {
+        terminal_download(true);
     }
 
     #[test]
