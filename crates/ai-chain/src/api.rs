@@ -509,7 +509,17 @@ impl ChainApi {
 
     /// `POST /v1/submit` with the signed bytes: the txId the node took.
     pub async fn submit(&self, signed: &[u8]) -> Result<B32, ApiError> {
-        let d = self.post("submit", &json!({ "signed": ai_keys::hex::encode0x(signed) })).await?;
+        // A 504 is returned *after* relay. A proxy error need not mean
+        // rejection either. Keep following the locally computed txId.
+        let d = match self.post("submit", &json!({ "signed": ai_keys::hex::encode0x(signed) })).await {
+            Err(ApiError::Refused { status, code, message })
+                if code == "not_json"
+                    || (status >= 500 && !(status == 503 && matches!(code.as_str(), "unavailable" | "frozen"))) =>
+            {
+                return Err(ApiError::Unreachable(format!("submit outcome unknown ({status} {code}): {message}")));
+            }
+            other => other?,
+        };
         word(&d["txId"], "submit.txId")
     }
 

@@ -1202,10 +1202,21 @@ fn way_back_file(sys: &dyn Sys, feed: &Feed, version: &str) -> Option<PathBuf> {
 /// Watches the service: it must answer as `version` for `need` seconds in
 /// a row, from one run, within 10 minutes.
 fn watch(sys: &dyn Sys, version: &str, need: u64) -> bool {
-    let start = sys.mono();
+    let windows = sys.install().0 == Install::Windows;
+    let mut last = sys.mono();
+    let mut t = 0u64;
     let mut since: Option<(u64, u32)> = None;
-    while sys.mono().saturating_sub(start) <= WATCH_SECS {
-        let t = sys.mono();
+    loop {
+        let now = sys.mono();
+        let gap = now.saturating_sub(last);
+        last = now;
+        // Windows Instant includes suspend. Beyond the 15s probe timeout
+        // and a normal sleep (plus scheduling slack), charge one poll to
+        // both clocks, not an entire night of silence or good health.
+        t = t.saturating_add(if windows && gap > 3 * LOOK_SECS { LOOK_SECS } else { gap });
+        if t > WATCH_SECS {
+            break;
+        }
         match sys.ask() {
             Some(g) if g.version == version => match since {
                 Some((t0, pid)) if pid == g.pid => {

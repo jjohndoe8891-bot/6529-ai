@@ -355,7 +355,13 @@ impl ChainDesk {
     pub(crate) fn note_open(&self, tx_id: &B32, payer: &Address, provider: &Address, amount: u128, expires_at: u64) {
         let id = records::channel_id(tx_id);
         self.channels.change(|s| {
-            if s.paying.iter().any(|p| p.open_tx == h32(tx_id)) {
+            if let Some(p) = s.paying.iter_mut().find(|p| p.open_tx == h32(tx_id)) {
+                // The same signed draft can be submitted again after a
+                // refusal. Reuse its row without resetting any progress.
+                if p.state == "failed" {
+                    p.state = "opening".into();
+                    p.problem = None;
+                }
                 return;
             }
             s.paying.push(Paying {

@@ -449,6 +449,40 @@ async fn with_ipfs_off_or_full_a_checkpoint_stays_local_and_says_why() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn regression_unsent_wake_keeps_service_record() {
+    let dir = temp_dir("helper-down");
+    let h = host(&dir, None).await;
+    let mut req = create("w-nap");
+    req["sleep"] = json!({});
+    let (status, v) = h.env.post("/ai/v1/vm/sessions", req).await;
+    assert_eq!(status, 201, "{v}");
+    let path = "/ai/v1/vm/sessions/w-nap";
+    let (status, v) = h.env.post(&format!("{path}/sleep"), json!({})).await;
+    assert_eq!(status, 200, "{v}");
+    let record = dir.join("host/asleep/w-nap.json");
+    let before = std::fs::read(&record).unwrap();
+    let client = ai_host::helper::HelperClient::socket(dir.join("absent.sock"));
+    h.offers.host().unwrap().add_backend(
+        Offer::Vm,
+        HostBackend {
+            helper: None,
+            backend: Arc::new(client.backend(Offer::Vm, "tar")),
+            max: max_limits(),
+            images: dir.join("images"),
+            max_sessions: 4,
+        },
+    );
+    let (status, v) = h.env.post(&format!("{path}/wake"), json!({"generation": 1})).await;
+    assert!(status >= 400 && v.to_string().contains("absent.sock"), "{status} {v}");
+    assert!(h.backend.workspace(&SessionId::new("w-nap").unwrap()).exists());
+    let kept = std::fs::read(record).ok() == Some(before);
+    let (get, view) = h.env.get(path).await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!((get, kept, view["state"].as_str()), (200, true, Some("asleep")), "{v}");
+}
+
 #[tokio::test]
 async fn suspend_frees_the_sandbox_and_keeps_a_record() {
     let dir = temp_dir("suspend");

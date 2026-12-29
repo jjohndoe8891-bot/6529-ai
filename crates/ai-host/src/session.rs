@@ -395,6 +395,9 @@ impl Session {
                 self.state = SessionState::Running;
                 Ok(info)
             }
+            // No request reached the helper. A failed status call during the
+            // same outage would tell us nothing about the generation.
+            Err(e @ HostError::WakeNotSent(_)) => Err(e),
             Err(e) => {
                 if !matches!(self.backend.status(&self.spec.id).await, Ok(GuestStatus::Asleep)) {
                     self.state = SessionState::Failed;
@@ -713,6 +716,33 @@ mod tests {
             ["create", "start", "sleep", "wake 1", "sleep", "wake 2", "sleep", "destroy"],
             "refused calls never reached the backend"
         );
+    }
+
+    #[tokio::test]
+    async fn regression_uncertain_wake_still_spends_generation() {
+        let fake = Arc::new(FakeBackend::default());
+        let (mut s, _) = session(fake.clone());
+        s.create(None).await.unwrap();
+        s.start().await.unwrap();
+        s.sleep().await.unwrap();
+        fake.fail("wake");
+        fake.fail("status");
+        assert!(s.wake(1).await.is_err());
+        assert_eq!(s.state(), SessionState::Failed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regression_helper_connect_failure_keeps_generation() {
+        let (mut s, _) = session(Arc::new(FakeBackend::default()));
+        s.create(None).await.unwrap();
+        s.start().await.unwrap();
+        s.sleep().await.unwrap();
+        let missing = std::env::temp_dir().join(format!("missing-helper-{}.sock", std::process::id()));
+        let client = crate::helper::HelperClient::socket(missing);
+        s.backend = Arc::new(client.backend(ai_types::Offer::Vm, "fake"));
+        let err = s.wake(1).await.unwrap_err();
+        assert_eq!(s.state(), SessionState::Asleep, "unsent wake: {err}");
     }
 
     #[tokio::test]

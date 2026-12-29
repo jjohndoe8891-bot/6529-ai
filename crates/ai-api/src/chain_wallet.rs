@@ -361,6 +361,7 @@ pub(crate) async fn send_one(
     let (prepared, op) = prepare_action(state, d, a, &account).await?;
     let sig = d.wallet.sign(&account, &prepared.tx_id).map_err(|e| error(StatusCode::CONFLICT, "wallet_locked", e))?;
     let signed = prepared.signed(&account, &sig).map_err(refuse)?;
+    d.reserve_nonce(&prepared, || Ok(())).map_err(refuse)?;
     // An opening is noted before it goes out: a submit whose answer is lost
     // may still have reached the chain, and the book follows it by its txId.
     d.note_body(op, &prepared.tx.body, &account, &prepared.tx_id, false);
@@ -368,6 +369,7 @@ pub(crate) async fn send_one(
         Ok(id) => id,
         Err(e) => {
             if let ai_chain::api::ApiError::Refused { .. } = e {
+                d.release_refused(&prepared.tx_id, &e);
                 d.note_refused(&prepared.tx_id, &e.to_string());
             }
             return Err(refuse(e.to_string()));
@@ -588,3 +590,6 @@ mod tests {
         assert_eq!(message, "held already");
     }
 }
+
+#[cfg(test)]
+mod nonce_probe;

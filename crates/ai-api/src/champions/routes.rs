@@ -572,7 +572,11 @@ async fn send_as_founder(st: &crate::ApiState, f: &super::ChampionFile, body: Bo
     let prepared = ai_chain::register::prepare_as(&api, &network, &wallet, &founder, body, limits).await?;
     let sig = d.wallet.sign(&wallet, &prepared.tx_id)?;
     let signed = prepared.signed(&wallet, &sig)?;
-    let id = api.submit(&signed).await.map_err(|e| e.to_string())?;
+    d.reserve_nonce(&prepared, || Ok(()))?;
+    let id = api.submit(&signed).await.map_err(|e| {
+        d.release_refused(&prepared.tx_id, &e);
+        e.to_string()
+    })?;
     if id != prepared.tx_id {
         return Err("the node took the transaction under another txId".into());
     }

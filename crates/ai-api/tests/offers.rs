@@ -263,6 +263,7 @@ async fn ipfs_pins_list_and_proofs() {
 struct SetupPause {
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
+    slept: tokio::sync::Notify,
 }
 
 impl SetupPause {
@@ -276,6 +277,7 @@ impl SetupPause {
 struct FakeBackend {
     calls: Mutex<Vec<String>>,
     pause_setup: Option<Arc<SetupPause>>,
+    sleep_task: Option<(Arc<SetupPause>, PathBuf)>,
     /// Answers to `name`, "fake" when unset.
     called: Option<&'static str>,
     /// The trust each session was created with.
@@ -324,6 +326,16 @@ impl Backend for FakeBackend {
     }
     fn sleep<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<SleepInfo, HostError>> {
         Box::pin(async {
+            if let Some((task, snapshot)) = self.sleep_task.clone() {
+                // The sandbox helper finishes even if the caller goes away.
+                tokio::spawn(async move {
+                    task.wait().await;
+                    std::fs::write(snapshot, "asleep").unwrap();
+                    task.slept.notify_one();
+                })
+                .await
+                .unwrap();
+            }
             Ok(SleepInfo {
                 generation: 1,
                 slept_ms: 0,
@@ -371,6 +383,9 @@ impl Backend for FakeBackend {
     fn destroy<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             self.call(format!("destroy {id}"));
+            if let Some((_, snapshot)) = &self.sleep_task {
+                std::fs::remove_file(snapshot)?;
+            }
             Ok(())
         })
     }
@@ -395,6 +410,72 @@ async fn egress(dir: &Path) -> Arc<EgressOffer> {
 
 fn digest() -> String {
     format!("sha256:{}", "0".repeat(64))
+}
+
+#[tokio::test]
+async fn regression_sleep_disconnect() {
+    tokio::time::timeout(Duration::from_secs(10), sleep_request(true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn regression_sleep_connected() {
+    tokio::time::timeout(Duration::from_secs(10), sleep_request(false)).await.unwrap();
+}
+
+async fn sleep_request(disconnect: bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let pause = Arc::new(SetupPause::default());
+    let dir = temp_dir(&format!("sleep-{disconnect}"));
+    let images = dir.join("images");
+    std::fs::create_dir_all(images.join("rootfs")).unwrap();
+    let snapshot = dir.join("snapshot");
+    let backend = Arc::new(FakeBackend { sleep_task: Some((pause.clone(), snapshot.clone())), ..Default::default() });
+    let vm = HostBackend { backend: backend.clone(), max: max_limits(), images, max_sessions: 1, helper: None };
+    let range = SessionRange::DEFAULT;
+    let host = HostOffer::new(BTreeMap::from([(Offer::Vm, vm)]), dir.join("checkpoints"), range, range.proxy());
+    let offers = Offers::new();
+    offers.set_state(Offer::Vm, OfferState::Running { detail: None });
+    offers.set_host(Some(Arc::new(host)));
+    let env = setup(offers).await;
+    let req = json!({
+        "id": "work-1", "image": {"digest": digest(), "path": "rootfs"},
+        "process": {"argv": ["sleep", "3600"]}, "sleep": {}
+    });
+    let (code, body) = env.post("/ai/v1/vm/sessions", req).await;
+    assert_eq!(code, 201, "{body}");
+    let path = "/ai/v1/vm/sessions/work-1";
+    let address = env.api.trim_start_matches("http://");
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let req = format!("POST {path}/sleep HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {OWNER}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n");
+    socket.write_all(req.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::select! {
+        _ = pause.entered.notified() => (),
+        _ = socket.read_to_end(&mut reply) => panic!("{}", String::from_utf8_lossy(&reply)),
+    }
+    if disconnect {
+        socket.shutdown().await.unwrap();
+        // Wait for the server to observe EOF before letting the helper finish.
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.is_empty());
+    }
+    pause.resume.notify_one();
+    pause.slept.notified().await;
+    if !disconnect {
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+    }
+    let (_, list) = env.get("/ai/v1/vm/sessions").await;
+    let view = &list["data"][0];
+    let saved = dir.join("asleep/work-1.json").exists();
+    assert!(snapshot.exists());
+    let (wake, _) = env.post(&format!("{path}/wake"), json!({"generation":1})).await;
+    let (stop, _) = env.post(&format!("{path}/stop"), json!({})).await;
+    assert_eq!(stop, 200);
+    assert!(!snapshot.exists());
+    assert!(backend.calls().contains(&"destroy work-1".to_string()));
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!((view["state"].as_str(), saved, wake), (Some("asleep"), true, 200));
 }
 
 #[tokio::test]

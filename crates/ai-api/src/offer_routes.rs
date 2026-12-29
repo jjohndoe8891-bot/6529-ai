@@ -464,9 +464,13 @@ pub(crate) async fn session(req: Request<Incoming>, ctx: &Ctx, rest: &str, calle
             Ok(json(StatusCode::OK, &record))
         }
         (Method::POST, Some("sleep")) => {
-            // The backend logs the sleep, with its sizes.
-            let egress = ctx.state.offers.egress();
-            let view = host.sleep(&id, egress.as_deref(), None).await.map_err(host_error)?;
+            // The helper can finish after a disconnect. Finish saving the sleep here too.
+            let offers = &ctx.state.offers;
+            let egress = offers.egress();
+            let view = offers
+                .finish_setup(async move { host.sleep(&id, egress.as_deref(), None).await })
+                .await
+                .map_err(host_error)?;
             Ok(json(StatusCode::OK, &view))
         }
         (Method::POST, Some("wake")) => {

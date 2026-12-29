@@ -1157,6 +1157,68 @@ mod tests {
     use crate::config::Toggle;
     use ai_engines::{EngineState, SupervisorOptions};
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regression_relative_config() {
+        open_model(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regression_absolute_config() {
+        open_model(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn open_model(absolute: bool) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        // Run only this test in the config folder, without changing the other tests' cwd.
+        if std::env::var_os("AI_TEST_ENGINE_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!("config-engine-{absolute}-{}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .current_dir(&root)
+                .env("AI_TEST_ENGINE_CHILD", "1")
+                .status()
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        let bin = root.join("engine");
+        fs::write(&bin, "#!/bin/sh\nwhile [ $# -gt 1 ]; do\n if [ \"$1\" = -m ]; then cat \"$2\" > opened; exit $?; fi\n shift\ndone\nexit 2\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = PathBuf::from("6529-ai.toml");
+        fs::write(
+            &path,
+            format!("mode = 'local'\nport = 47812\ndata_dir = 'data'\n[engines]\nllama_server = '{}'\n", bin.display()),
+        )
+        .unwrap();
+        let cfg = crate::config::Config::load(&if absolute { root.join(&path) } else { path }).unwrap();
+        let models = cfg.data_dir().join("models/m");
+        fs::create_dir_all(&models).unwrap();
+        fs::write(models.join("m.gguf"), small_gguf()).unwrap();
+        let catalog = Catalog::parse(&format!(
+            "[[model]]\nid='m'\nengine='llama-cpp'\nmodality='chat'\nlicense='MIT'\n\
+             [[model.file]]\nname='m.gguf'\nrole='model'\nurl='https://example.com/m.gguf'\nsha256='{}'\nbytes=1\n",
+            "a".repeat(64)
+        ))
+        .unwrap();
+        let m = catalog.get("m").unwrap().clone();
+        let engines = Engines::new(SupervisorOptions::default()).unwrap();
+        let slot = engines.add("m", m.model.modality, m.model.engine, vec![]).unwrap();
+        let run = cfg.data_dir().join("run/engines");
+        let launcher = test_launcher(cfg.bins(), run.clone(), engines.clone());
+        launcher.run(slot, m, Serve::named("m"), models, false).await.unwrap();
+        let status = engines.find("m").unwrap().wait_for(Duration::from_secs(10), |s| s.restarts >= 1).await;
+        engines.shutdown().await;
+        let opened = fs::read(run.join("m/opened")).unwrap();
+        assert!(opened == small_gguf(), "opened {} bytes; restarts: {}", opened.len(), status.restarts);
+    }
+
     /// A GGUF file of one tensor of ggml type 43, which llama.cpp b12110
     /// stores as 1 byte a value, with its data written as a fork's type 43:
     /// 33 bytes for each 32 values.

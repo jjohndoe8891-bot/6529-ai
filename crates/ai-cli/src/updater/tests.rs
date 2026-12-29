@@ -102,6 +102,7 @@ struct Fake {
     models: RefCell<Vec<ModelState>>,
     now: Cell<u64>,
     mono: Cell<u64>,
+    suspend: Cell<u64>,
     lines: RefCell<Vec<String>>,
     installs: Cell<u32>,
     config: RefCell<String>,
@@ -148,6 +149,7 @@ impl Fake {
             models: RefCell::new(vec![]),
             now: Cell::new(T0),
             mono: Cell::new(0),
+            suspend: Cell::new(0),
             lines: RefCell::new(vec![]),
             installs: Cell::new(0),
             config: RefCell::new("before".into()),
@@ -390,9 +392,13 @@ impl Sys for Fake {
     fn crashed(&self) -> bool {
         !self.healthy.borrow().contains(&self.installed.borrow().version)
     }
-    fn install_package(&self, _file: &Path, version: &str, _keep_stopped: bool) -> RunEnd {
+    fn install_package(&self, _file: &Path, version: &str, keep_stopped: bool) -> RunEnd {
         self.installs.set(self.installs.get() + 1);
         let o = self.outcome.borrow().clone();
+        if self.deb.get().is_some() && o == RunEnd::Done {
+            // setup.sh restarts the unit; dpkg_i stops it again if requested.
+            self.stopped.set(keep_stopped);
+        }
         if matches!(o, RunEnd::Done | RunEnd::RegistrationFailed) {
             self.set_installed(version);
             *self.config.borrow_mut() = "after".into();
@@ -460,6 +466,7 @@ impl Sys for Fake {
         self.mono.get()
     }
     fn sleep(&self, secs: u64) {
+        let secs = if self.mono() == LOOK_SECS { secs + self.suspend.take() } else { secs };
         self.mono.set(self.mono.get() + secs);
         self.now.set(self.now.get() + secs);
     }
@@ -601,6 +608,35 @@ fn admission_lock_is_released_while_a_duplicate_descriptor_survives() {
     drop(duplicate);
     assert!(draining(&f));
     drop(next);
+}
+
+fn windows_watch(suspend: u64) {
+    let f = Fake::enforcing(&format!("watch-suspend-{suspend}"));
+    let to = "0.1.0-rc.12.1";
+    f.offer(10, to, b"rc31", &SECRET);
+    f.suspend.set(suspend);
+    let ran = run(&f).unwrap();
+    assert_eq!(f.suspend.get(), 0);
+    assert!(matches!(ran, Ran::Result(Outcome::Updated, _)), "{ran:?}");
+    assert!(f.mono() >= suspend + HEALTHY_SECS, "sleep cannot prove health");
+    assert_eq!(f.installed().unwrap().version, to);
+    assert_eq!(f.state().phase, Phase::Probation);
+    assert!(f.state().refused.is_empty());
+}
+
+#[test]
+fn windows_watch_awake() {
+    windows_watch(0);
+}
+
+#[test]
+fn windows_watch_long_sleep() {
+    windows_watch(3600);
+}
+
+#[test]
+fn windows_watch_short_sleep() {
+    windows_watch(120);
 }
 
 #[test]
@@ -1758,6 +1794,84 @@ fn deb_interrupted_legacy_recovery_does_not_replay_an_undo_copy() {
     assert_eq!(*f.config.borrow(), "edited");
     assert!(!f.state().config_kept);
     assert!(undo.exists());
+}
+
+#[cfg(target_os = "linux")]
+fn abort_deb_upgrade(f: &Fake) {
+    // Run the two old-package scripts against a private unit and filesystem.
+    let root = &f.dir;
+    std::fs::create_dir_all(root.join("run/systemd/system")).unwrap();
+    let active = root.join("active");
+    if !f.stopped() {
+        std::fs::write(&active, b"").unwrap();
+    }
+    let stub = r#"systemctl() {
+        case "$1" in
+            is-active) test -f active ;;
+            stop) rm -f active ;;
+            start) : > active ;;
+            *) exit 2 ;;
+        esac
+    }"#;
+    for (script, action) in [
+        (include_str!("../../../../deploy/release/linux/debian/prerm"), "upgrade"),
+        (include_str!("../../../../deploy/release/linux/debian/postinst"), "abort-upgrade"),
+    ] {
+        let script = script.replace("/run/", "./run/").replace("/usr/share/debconf/confmodule", "/dev/null");
+        assert!(std::process::Command::new("/bin/sh")
+            .current_dir(root)
+            .args(["-c", &format!("{stub}\n{script}"), "script", action, "0.1.0~rc.12.1"])
+            .status()
+            .unwrap()
+            .success());
+        if action == "upgrade" {
+            assert!(!active.exists());
+        }
+    }
+    f.stopped.set(!active.exists());
+}
+
+#[cfg(target_os = "linux")]
+fn retry_after_disk_full(prerm: bool, user_stop: bool) {
+    let f = Fake::enforcing(&format!("full-{prerm}-{user_stop}"));
+    let pkg = DebPackage::ALL[0];
+    f.deb.set(Some(pkg));
+    f.offer_debs(10, "0.1.0-rc.12.1", pkg);
+    f.stopped.set(user_stop);
+    let before = f.installed().unwrap();
+    *f.outcome.borrow_mut() = dpkg_outcome(Some(1), "No space left on device");
+    if prerm {
+        f.on_install.set(Some(abort_deb_upgrade));
+    }
+    assert!(matches!(run(&f).unwrap(), Ran::Result(Outcome::Failed, _)));
+    assert!(f.on_install.get().is_none());
+    assert_eq!(f.installed().unwrap(), before);
+    assert_eq!(f.state().tries, 1);
+    assert!(matches!(run(&f).unwrap(), Ran::Blocked(_)));
+    f.sleep(3600);
+    *f.outcome.borrow_mut() = RunEnd::Done;
+    assert!(matches!(run(&f).unwrap(), Ran::Result(Outcome::Updated, _)));
+    assert_eq!(f.installs.get(), 2);
+    assert_eq!((f.stopped(), f.state().stopped), (user_stop, user_stop));
+    assert_eq!(f.state().phase, if user_stop { Phase::Idle } else { Phase::Probation });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn disk_full_after_prerm() {
+    retry_after_disk_full(true, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn disk_full_before_prerm() {
+    retry_after_disk_full(false, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn disk_full_user_stop() {
+    retry_after_disk_full(true, true);
 }
 
 #[test]
