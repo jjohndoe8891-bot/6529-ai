@@ -172,14 +172,20 @@ impl Fit {
         self.fits(&started, name, need, &budget, failed)
     }
 
+    #[cfg(test)]
+    fn hold(&self, holder: &str, bytes: u64) -> Result<(), String> {
+        self.hold_counting(holder, bytes, |_| false)
+    }
+
     /// Holds `bytes` of GPU memory for session `holder` while it runs, when
     /// the models started leave that much: their files within the files'
     /// budget less the hold's share, and with their working memory within
     /// the room less the hold. Checking and holding are one step. Where
     /// models don't run on GPUs with memory of their own, a hold takes
     /// nothing from them and always passes.
-    pub fn hold(&self, holder: &str, bytes: u64) -> Result<(), String> {
+    pub fn hold_counting(&self, holder: &str, bytes: u64, failed: impl Fn(&str) -> bool) -> Result<(), String> {
         let started = lock(&self.started);
+        let started: Vec<_> = started.iter().filter(|(name, _)| !failed(name)).collect();
         let mut held = lock(&self.held);
         if let Some(budget) = self.budget.filter(|b| b.runs_on == RunsOn::Gpu) {
             let others: u64 = held.iter().filter(|(h, _)| h != holder).map(|(_, b)| b).sum();
@@ -548,7 +554,7 @@ pub(crate) mod tests {
     }
 
     /// A computer with one NVIDIA L4 of 22.5 GiB, as nvidia-smi gives it.
-    fn l4() -> MachineProfile {
+    pub(crate) fn l4() -> MachineProfile {
         MachineProfile {
             os: Os::Linux,
             memory_bytes: 16 * GIB,
