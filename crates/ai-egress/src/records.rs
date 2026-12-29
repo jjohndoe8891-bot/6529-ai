@@ -337,9 +337,14 @@ impl SessionLog {
         let _ = self.kept.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |k| Some(k.saturating_sub(n)));
     }
 
-    /// Fills in `seq` and `prev`, writes the line, and moves the head.
+    /// Fills in `seq` and `prev`, writes the line, and moves the head. Once
+    /// a write has failed it writes no more: that write may have left part
+    /// of a line, which `open` cuts off only while it is the last.
     pub fn append(&self, mut rec: Record) -> io::Result<Record> {
         let mut st = lock(&self.state);
+        if self.is_failed() {
+            return Err(io::Error::other("an earlier record couldn't be written"));
+        }
         rec.seq = st.head.records;
         rec.prev = st.head.sha256.clone();
         let line = serde_json::to_vec(&rec).map_err(io::Error::other)?;
@@ -510,6 +515,25 @@ mod tests {
         assert!(verify_log(&path).is_err());
         let log = SessionLog::open(&path).unwrap();
         assert_eq!(log.head(), head);
+        assert_eq!(verify_log(&path).unwrap(), head);
+    }
+
+    /// A full disk can take part of a line. A request still open then ends
+    /// later, when there may be room again, and its record must not follow
+    /// the torn one.
+    #[test]
+    fn nothing_follows_a_line_whose_write_failed() {
+        let dir = temp_dir("failed");
+        let path = dir.join("s1.jsonl");
+        let log = SessionLog::open(&path).unwrap();
+        log.append(rec("GET")).unwrap();
+        let head = log.head();
+        // What a write that failed partway leaves.
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"seq\":1,\"pr").unwrap();
+        log.failed.store(true, Ordering::Relaxed);
+        assert!(log.append(rec("CONNECT")).is_err());
+        drop(log);
+        assert_eq!(SessionLog::open(&path).unwrap().head(), head);
         assert_eq!(verify_log(&path).unwrap(), head);
     }
 
