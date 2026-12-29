@@ -428,10 +428,18 @@ impl ChainDesk {
         matches!(self.api().state(&records::channel_key(id)).await, Ok((_, None)))
     }
 
+    /// Whether the chain can still hold a channel with these dates.
+    fn may_still_be_held(&self, expires_at: u64, settle_at: u64) -> bool {
+        self.chain_now() < expires_at.max(settle_at)
+    }
+
     /// Moves the channels this computer opened on: an opening in a block
     /// is open, and a channel gone at the finalized block is closed. A row
     /// that changed while the chain was read, such as a close sent
-    /// meanwhile, keeps its change.
+    /// meanwhile, keeps its change. A channel too new to be final is also
+    /// missing there when one read of the head misses it, so a closed row
+    /// is read again until the channel would have settled anyway, and taken
+    /// back if the head shows it.
     async fn follow_paying(&self) {
         let api = self.api();
         for p in self.channels.stored().paying {
@@ -439,11 +447,12 @@ impl ChainDesk {
                 "opening" => ("opening", p32(&p.open_tx)),
                 "closing" => ("closing", p.close_tx.as_deref().map(p32).unwrap_or([0; 32])),
                 "open" => ("open", [0; 32]),
+                "closed" if self.may_still_be_held(p.expires_at, p.settle_at) => ("closed", [0; 32]),
                 _ => continue,
             };
             let id = p32(&p.channel_id);
             let same = |c: &Paying| c.state == p.state && c.close_tx == p.close_tx;
-            if state != "open" {
+            if matches!(state, "opening" | "closing") {
                 let done = match api.tx(&tx).await {
                     Ok(TxState::InBlock { code: 0, .. } | TxState::Final { code: 0, .. }) => Ok(true),
                     Ok(TxState::Pending) => Ok(false),
@@ -471,13 +480,15 @@ impl ChainDesk {
             let rec = self.read_channel(&id).await;
             // Gone at the head: closed or settled, and for good only once
             // the finalized block agrees.
-            let gone = matches!(rec, Ok(None)) && state != "opening" && self.gone_for_good(&id).await;
+            let gone = matches!(rec, Ok(None)) && matches!(state, "open" | "closing") && self.gone_for_good(&id).await;
             self.channels.change(|s| {
                 let Some(c) = s.paying.iter_mut().find(|c| c.channel_id == p.channel_id && same(c)) else { return };
                 match rec {
                     Ok(Some(r)) => {
                         if state == "opening" {
                             c.state = "open".into();
+                        } else if state == "closed" {
+                            c.state = if c.close_tx.is_some() { "closing".into() } else { "open".into() };
                         }
                         c.deposited = r.deposited.to_string();
                         c.paid = r.paid.to_string();
@@ -493,10 +504,11 @@ impl ChainDesk {
 
     /// Brings the paid totals of the channels that pay this computer up to
     /// the chain's, so a voucher already paid out isn't claimed again, and
-    /// marks a channel gone at the finalized block as ended.
+    /// marks a channel gone at the finalized block as ended. An ended row is
+    /// read again, as in [`ChainDesk::follow_paying`].
     async fn follow_served(&self) {
         for c in self.channels.stored().served {
-            if c.ended {
+            if c.ended && !self.may_still_be_held(c.expires_at, c.settle_at) {
                 continue;
             }
             let id = p32(&c.channel_id);
@@ -506,6 +518,7 @@ impl ChainDesk {
                         x.paid = r.paid.to_string();
                         x.deposited = r.deposited.to_string();
                         x.read_ms = now_ms();
+                        x.ended = false;
                     }
                 }),
                 Ok(None) if self.gone_for_good(&id).await => self.channels.change(|s| {
@@ -635,6 +648,7 @@ impl Channels for ChainDesk {
                             c.expires_at = r.expires_at;
                             c.settle_at = r.settle_at;
                             c.read_ms = at;
+                            c.ended = false;
                         }
                         None => s.served.push(Served {
                             channel_id: key.clone(),
@@ -1187,6 +1201,144 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn test_pay_key() -> B32 {
+        let PayKey::Ed25519(k) = ai_pay::messages::PaySigner::from_secret([3; 32]).pay_key() else {
+            panic!("a pay key")
+        };
+        k
+    }
+    /// A stand-in chain API on loopback that holds one channel's record at
+    /// the head and at the finalized block, each as the flags say.
+    async fn chain_holding(id: B32) -> (Arc<ChainDesk>, Arc<Mutex<(bool, bool)>>) {
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use serde_json::json;
+        let flags = Arc::new(Mutex::new((false, false)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let held = flags.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let held = held.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let head = req.uri().to_string().ends_with("?at=head");
+                        let here = if head { lock(&held).0 } else { lock(&held).1 };
+                        let value = here.then(|| {
+                            hex::encode0x(
+                                &Channel {
+                                    payer: word(&Address([4; 20])),
+                                    provider: word(&Address([3; 20])),
+                                    asset_id: register::fake6529(),
+                                    deposited: 1_000_000_000,
+                                    paid: 0,
+                                    key_type: 2,
+                                    key: test_pay_key(),
+                                    opened_at: 1,
+                                    expires_at: now_ms() + 48 * HOUR,
+                                    settle_at: now_ms() + 72 * HOUR,
+                                }
+                                .encode(),
+                            )
+                        });
+                        let read = json!({"at": if head {"head"} else {"finalized"}, "height": 1,
+                            "root": h32(&[0; 32]), "slot": 1, "time": now_ms(), "finalizedHeight": 1,
+                            "headHeight": 1, "network": h32(&NET)});
+                        let body = json!({"read": read, "data": {"value": value}}).to_string();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(bytes::Bytes::from(body))))
+                        }
+                    });
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("ai-api-channels-gone-{}-{}", id[0], std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = crate::chain::ChainSettings {
+            api,
+            network: Some(NET),
+            refresh: Duration::from_secs(30),
+            max_lag: Duration::from_secs(3_600),
+            max_fee: 1,
+            data_dir: Some(dir),
+            clock: crate::chain::ChainClock::Computer,
+        };
+        (ChainDesk::new(settings, reqwest::Client::builder().no_proxy().build().unwrap()), flags)
+    }
+
+    /// One row of each kind for channel `id`, settling `settle_in` ms from now.
+    fn both_rows(desk: &ChainDesk, id: u8, state: &str, settle_in: i64) {
+        let settle_at = now_ms().saturating_add_signed(settle_in);
+        let paying: Paying = serde_json::from_value(serde_json::json!({
+            "channelId": h32(&[id; 32]), "openTx": h32(&[id; 32]), "provider": Address([3; 20]).to_string(),
+            "payer": Address([4; 20]).to_string(), "deposited": "1000000000",
+            "expiresAt": settle_at - 24 * HOUR, "settleAt": settle_at, "state": state,
+        }))
+        .unwrap();
+        desk.channels.change(|s| {
+            s.paying.push(paying);
+            s.served.push(served_row(id, &Address([3; 20]), &test_pay_key(), now_ms(), settle_at));
+        });
+    }
+
+    /// (the paying row's state, the served row ended, claims due)
+    async fn follow(desk: &ChainDesk) -> (String, bool, usize) {
+        desk.follow_paying().await;
+        desk.follow_served().await;
+        let st = desk.channels.stored();
+        let due = desk.due_claims(&Address([3; 20]), now_ms() + PAUSE_MS, now_ms(), Some(now_ms())).len();
+        (st.paying[0].state.clone(), st.served[0].ended, due)
+    }
+
+    /// A channel not final yet, missing from one read of the head, is taken
+    /// back once the head shows it again.
+    #[tokio::test]
+    async fn a_new_channel_missing_from_one_read_comes_back() {
+        let (desk, chain) = chain_holding([21; 32]).await;
+        both_rows(&desk, 21, "open", 72 * HOUR as i64);
+        *lock(&chain) = (false, false);
+        let missed = follow(&desk).await;
+        *lock(&chain) = (true, false);
+        assert_eq!(follow(&desk).await, ("open".to_string(), false, 1), "after {missed:?}");
+    }
+
+    /// The same when a voucher's read of the head is the one that finds it.
+    #[tokio::test]
+    async fn a_voucher_s_read_takes_an_ended_channel_back() {
+        let (desk, chain) = chain_holding([22; 32]).await;
+        both_rows(&desk, 22, "open", 72 * HOUR as i64);
+        *lock(&chain) = (false, false);
+        follow(&desk).await;
+        *lock(&chain) = (true, false);
+        desk.channels.change(|s| s.served[0].read_ms = 0);
+        assert!(desk.provider_channel(&[22; 32]).await.is_some());
+        assert!(!desk.channels.stored().served[0].ended);
+    }
+
+    /// Controls: a channel the finalized block still holds stays open; one
+    /// that was final and then went stays closed; and one past its settling
+    /// isn't read again.
+    #[tokio::test]
+    async fn a_channel_that_is_gone_stays_closed() {
+        let (desk, chain) = chain_holding([23; 32]).await;
+        both_rows(&desk, 23, "open", 72 * HOUR as i64);
+        *lock(&chain) = (false, true);
+        assert_eq!(follow(&desk).await, ("open".to_string(), false, 1), "not gone at the finalized block");
+        *lock(&chain) = (true, true);
+        follow(&desk).await;
+        *lock(&chain) = (false, false);
+        for _ in 0..2 {
+            assert_eq!(follow(&desk).await, ("closed".to_string(), true, 0));
+        }
+        let (desk, chain) = chain_holding([24; 32]).await;
+        both_rows(&desk, 24, "closed", -(HOUR as i64));
+        desk.channels.change(|s| s.served[0].ended = true);
+        *lock(&chain) = (true, true);
+        assert_eq!(follow(&desk).await, ("closed".to_string(), true, 0), "settled: left alone");
     }
 
     #[test]
