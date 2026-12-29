@@ -75,6 +75,21 @@ impl Backend for FakeBackend {
     fn status<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<GuestStatus, HostError>> {
         Box::pin(async { Ok(GuestStatus::Running) })
     }
+    fn sleep<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<ai_host::SleepInfo, HostError>> {
+        Box::pin(async {
+            Ok(ai_host::SleepInfo {
+                generation: 1,
+                slept_ms: 0,
+                disk_bytes: 0,
+                memory_bytes: 0,
+                memory_kept_bytes: 0,
+                took_ms: 0,
+            })
+        })
+    }
+    fn wake<'a>(&'a self, _: &'a SessionId, generation: u32) -> BoxFuture<'a, Result<ai_host::WakeInfo, HostError>> {
+        Box::pin(async move { Ok(ai_host::WakeInfo { generation, took_ms: 1, notes: String::new() }) })
+    }
     fn stop<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             self.call(format!("stop {id}"));
@@ -236,6 +251,41 @@ async fn a_session_started_without_internet_access_gets_it_when_its_list_changes
     let (status, v) = env.owner("GET", "/ai/v1/egress/sessions/early", None).await;
     assert_eq!((status, v["active"].as_bool()), (200, Some(true)), "{v}");
     let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+async fn route_after_restart(nap: bool) {
+    let env = setup(if nap { "wake-routes" } else { "awake-routes" }).await;
+    let route =
+        json!({"name":"code-host", "base":"https://api.example.com/v1", "inject":{"type":"bearer"}, "secret":"dummy"});
+    assert_eq!(env.owner("POST", "/ai/v1/egress/routes", Some(route)).await.0, 201);
+    let mut body = create("r1");
+    body["routes"] = json!(["code-host"]);
+    let (status, v) = env.owner("POST", "/ai/v1/vm/sessions", Some(body)).await;
+    assert_eq!((status, &v["routes"]), (201, &json!(["code-host"])));
+    if nap {
+        assert_eq!(env.owner("POST", "/ai/v1/vm/sessions/r1/sleep", Some(json!({}))).await.0, 200);
+    }
+    env.offers.set_egress(None);
+    env.egress.egress.unregister_all();
+    if nap {
+        assert_eq!(env.owner("POST", "/ai/v1/vm/sessions/r1/wake", Some(json!({}))).await.0, 200);
+    }
+    env.offers.set_egress(Some(env.egress.clone()));
+    env.offers.host().unwrap().register_all(&env.egress).await;
+    let (status, v) = env.owner("GET", "/ai/v1/vm/sessions/r1", None).await;
+    assert_eq!((status, &v["egressRecorded"]), (200, &json!(true)));
+    assert_eq!(v["routes"], json!(["code-host"]));
+    std::fs::remove_dir_all(&env.dir).unwrap();
+}
+
+#[tokio::test]
+async fn sess_e_wake() {
+    route_after_restart(true).await;
+}
+
+#[tokio::test]
+async fn sess_e_control() {
+    route_after_restart(false).await;
 }
 
 #[tokio::test]
