@@ -542,6 +542,8 @@ pub fn import(
              the session's user: run the sessions through the sandbox helper, or the service as root",
         ));
     }
+    clear_cut_off(images);
+    let _running = hold(images);
     room_for(images, room_needed(limits))?;
     match kind {
         "ext4" => import_ext4(images, record, layers, as_root, limits, &guests(images)),
@@ -702,6 +704,49 @@ pub fn import_folder(
 fn attempt() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     format!("{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The images folder, locked while an import writes in it. The system
+/// drops the lock when the process ends, however it ends. On a file system
+/// without such locks the import runs without one, and
+/// [`clear_cut_off`] deletes nothing there.
+#[cfg(unix)]
+fn hold(images: &Path) -> Option<fs::File> {
+    fs::create_dir_all(images).ok()?;
+    let dir = fs::File::open(images).ok()?;
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockShared).ok()?;
+    Some(dir)
+}
+
+/// Deletes what imports that were cut off, by a crash or a stop, left in
+/// the images folder: the hidden files and folders [`attempt`] names. Does
+/// nothing while an import runs there, in this process or another.
+#[cfg(unix)]
+pub fn clear_cut_off(images: &Path) {
+    let Ok(dir) = fs::File::open(images) else { return };
+    if rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(images) else { return };
+    for entry in entries.flatten().filter(|e| is_unfinished(&e.file_name().to_string_lossy())) {
+        let path = entry.path();
+        match remove_any(&path) {
+            Ok(()) => log::info!("removed {}, which an import that was cut off left", path.display()),
+            Err(e) => log::warn!("cannot remove {}, which an import that was cut off left: {e}", path.display()),
+        }
+    }
+}
+
+/// Whether `name` is one an import gives a file or folder it hasn't
+/// finished: `.oci-<64 hex>`, what it is, and its [`attempt`].
+#[cfg(unix)]
+fn is_unfinished(name: &str) -> bool {
+    let Some((hex, rest)) = name.strip_prefix(".oci-").and_then(|n| n.split_at_checked(64)) else { return false };
+    let rest = rest.strip_prefix(".ext4").unwrap_or(rest);
+    let attempt = [".part-", ".staging-", ".init-", ".oci.json.part-"].iter().find_map(|p| rest.strip_prefix(p));
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    Digest::from_hex(hex).is_ok()
+        && attempt.and_then(|a| a.split_once('-')).is_some_and(|(pid, n)| number(pid) && number(n))
 }
 
 /// Puts a finished image, `made`, in place as `name`, with its record: the

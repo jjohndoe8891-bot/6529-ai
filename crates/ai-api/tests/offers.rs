@@ -448,6 +448,33 @@ async fn disconnected_create_and_wake_keep_the_update_gate_until_backend_complet
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_offer_that_starts_removes_what_a_cut_off_import_left() {
+    let dir = temp_dir("cut-off-import");
+    let (images, hex) = (dir.join("images"), "a".repeat(64));
+    let vm = HostBackend {
+        helper: None,
+        backend: Arc::new(FakeBackend::default()),
+        max: max_limits(),
+        images: images.clone(),
+        max_sessions: 2,
+    };
+    let left = images.join(format!(".oci-{hex}.part-1-0"));
+    let image = images.join(format!("oci-{hex}"));
+    std::fs::create_dir_all(&image).unwrap();
+    std::fs::create_dir_all(&left).unwrap();
+    let range = SessionRange::DEFAULT;
+    let host = HostOffer::new(BTreeMap::from([(Offer::Vm, vm.clone())]), dir.join("checkpoints"), range, range.proxy());
+    let at_start = left.exists();
+    std::fs::create_dir_all(&left).unwrap();
+    host.add_backend(Offer::Vm, vm);
+    let turned_on = left.exists();
+    assert!(image.is_dir(), "the finished image stays");
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!((at_start, turned_on), (false, false), "left after the service's start and the offer's");
+}
+
 #[tokio::test]
 async fn a_backend_that_refuses_the_networks_sessions_runs_only_this_computers() {
     let dir = temp_dir("network-refused");

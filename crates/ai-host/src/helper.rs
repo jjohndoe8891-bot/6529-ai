@@ -407,6 +407,13 @@ pub struct Helper {
 
 impl Helper {
     pub fn new(cfg: HelperConfig, version: &str) -> Helper {
+        // Nothing is imported yet, so these were left by a helper that
+        // stopped partway through an import.
+        let _ = std::fs::remove_dir_all(cfg.work.join("oci"));
+        #[cfg(unix)]
+        for o in cfg.offers.values() {
+            crate::oci::clear_cut_off(&o.images);
+        }
         let nanos =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         Helper {
@@ -1976,6 +1983,58 @@ mod tests {
         #[cfg(not(unix))]
         assert!(made.unwrap_err().to_string().contains("needs Linux"));
         assert!(!work.exists(), "the helper deletes what it received");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_starts_removes_what_a_cut_off_import_left() {
+        let s = setup("cut-off");
+        let (images, hex) = (s.dir.join("images"), "a".repeat(64));
+        let kept = [
+            format!("oci-{hex}/bin"),
+            format!(".oci-{hex}.oci.json"),
+            ".oci-notes.part-1-0".to_string(),
+            format!(".oci-{hex}.part-of-mine"),
+        ];
+        let left = [
+            format!(".oci-{hex}.part-1-0/bin"),
+            format!(".oci-{hex}.ext4.staging-1-0/bin"),
+            format!(".oci-{hex}.ext4.part-1-0"),
+            format!(".oci-{hex}.ext4.init-1-0"),
+            format!(".oci-{hex}.ext4.oci.json.part-1-1"),
+        ];
+        for name in kept.iter().chain(&left) {
+            let path = images.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let layers = s.dir.join("work/oci").join(&hex);
+        std::fs::create_dir_all(&layers).unwrap();
+        std::fs::write(layers.join("0"), "a layer").unwrap();
+        let again = HelperConfig {
+            offers: BTreeMap::from([(
+                Offer::Vm,
+                HelperOffer {
+                    backend: s.fake.clone(),
+                    max: Limits { cpu_millis: 1000, memory_bytes: MIB, disk_bytes: MIB, pids: 8 },
+                    max_sessions: 1,
+                    images: images.clone(),
+                    gpu: None,
+                    gpu_error: None,
+                },
+            )]),
+            session_network: None,
+            proxy_listen: None,
+            runner: s.runner.clone(),
+            work: s.dir.join("work"),
+        };
+        let _started = Helper::new(again, "test");
+        for name in &kept {
+            assert!(images.join(name).exists(), "{name} is gone");
+        }
+        assert!(images.join("rootfs/bin/sh").is_file() && images.join("disk.ext4").is_file());
+        let still = left.iter().filter(|n| images.join(n).exists()).count();
+        assert_eq!((still, layers.exists()), (0, false), "leftovers in the images folder, and the layers' copy");
     }
 
     #[tokio::test]

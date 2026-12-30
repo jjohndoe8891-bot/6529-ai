@@ -829,6 +829,17 @@ fn made_on_linux(backend: &HostBackend) -> String {
     )
 }
 
+/// Deletes what a container image's import that was cut off left in
+/// `backend`'s images folder. The sandbox helper clears its own.
+fn clear_cut_off_imports(backend: &HostBackend) {
+    #[cfg(unix)]
+    if backend.helper.is_none() {
+        oci::clear_cut_off(&backend.images);
+    }
+    #[cfg(not(unix))]
+    let _ = backend;
+}
+
 /// The longest one exec may run.
 const MAX_EXEC: Duration = Duration::from_secs(3600);
 const DEFAULT_EXEC: Duration = Duration::from_secs(600);
@@ -853,6 +864,9 @@ impl HostOffer {
         // Nothing runs yet, so whatever is there was left by a stop
         // partway through a checkpoint or a fetch.
         let _ = std::fs::remove_dir_all(&staging);
+        for backend in backends.values() {
+            clear_cut_off_imports(backend);
+        }
         let owner_key: [u8; 32] = ai_store::random_bytes(32).try_into().unwrap_or([0; 32]);
         let asleep_dir = checkpoints.with_file_name("asleep");
         // Each sleeping session's guest holds its addresses, so its slot
@@ -1117,6 +1131,7 @@ impl HostOffer {
 
     /// Lets `offer` take sessions, on `backend`.
     pub fn add_backend(&self, offer: Offer, backend: HostBackend) {
+        clear_cut_off_imports(&backend);
         self.backends.write().unwrap_or_else(|e| e.into_inner()).insert(offer, backend);
     }
 

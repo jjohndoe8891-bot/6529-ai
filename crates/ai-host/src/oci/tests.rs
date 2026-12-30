@@ -624,4 +624,79 @@ mod unpack {
         let names: Vec<_> = fs::read_dir(&images).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 2, "the image and its record: {names:?}");
     }
+
+    fn record(digit: &str) -> OciRecord {
+        let digest = format!("sha256:{}", digit.repeat(64));
+        OciRecord {
+            reference: format!("docker.io/library/x@{digest}"),
+            digest: digest.clone(),
+            manifest: digest,
+            platform: "linux/amd64".into(),
+            layers: vec![],
+            bytes: 0,
+            entries: 0,
+        }
+    }
+
+    /// Checks nothing itself: the process the two tests below start, whose
+    /// import waits for ever on a pipe in a layer's place.
+    #[test]
+    fn child_that_imports_until_it_is_killed() {
+        let Some(base) = std::env::var_os("AI_HOST_IMPORT_CHILD").map(PathBuf::from) else { return };
+        let layer = LayerFile { path: base.join("pipe"), compression: Compression::None };
+        let _ = import(&base.join("images"), "folder", &mut record("7"), &[layer], &limits(), Owners::AsWhoeverRuns);
+    }
+
+    /// Starts an import in a process of its own and waits until its hidden
+    /// folder is there.
+    fn import_that_waits(d: &Dirs) -> (std::process::Child, PathBuf) {
+        let made = std::process::Command::new("mkfifo").arg(d.base.join("pipe")).status().unwrap();
+        assert!(made.success());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "oci::tests::unpack::child_that_imports_until_it_is_killed"])
+            .env("AI_HOST_IMPORT_CHILD", &d.base)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..1000 {
+            let hidden = fs::read_dir(d.base.join("images")).into_iter().flatten().flatten().map(|e| e.path());
+            if let Some(p) = hidden.into_iter().find(|p| p.to_string_lossy().contains(".part-")) {
+                return (child, p);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the import never started");
+    }
+
+    fn import_small(d: &Dirs) -> String {
+        let good = layer(d, 1, &[E::File("hostname", "x")]);
+        let images = d.base.join("images");
+        import(&images, "folder", &mut record("8"), &[good], &limits(), Owners::AsWhoeverRuns).unwrap()
+    }
+
+    #[test]
+    fn the_next_import_removes_what_a_killed_import_left() {
+        let d = dirs("killed");
+        let (mut child, left) = import_that_waits(&d);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(left.is_dir(), "the killed import left its folder");
+        let name = import_small(&d);
+        assert!(d.base.join("images").join(name).join("hostname").is_file());
+        assert!(!left.exists(), "the killed import's folder is still there");
+    }
+
+    #[test]
+    fn an_import_keeps_the_files_of_one_still_running() {
+        let d = dirs("still-running");
+        let (mut child, theirs) = import_that_waits(&d);
+        let name = import_small(&d);
+        let kept = theirs.is_dir();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(kept, "the running import's folder is gone");
+        assert!(d.base.join("images").join(name).join("hostname").is_file());
+    }
 }
