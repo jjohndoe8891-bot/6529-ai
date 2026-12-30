@@ -5,12 +5,14 @@
 # a build that passes the folder checks stops right after them.
 # Only for a throwaway Linux runner.
 set -uo pipefail
+umask 022
 [ "${GITHUB_ACTIONS:-}" = true ] || { echo "only on a throwaway GitHub runner"; exit 1; }
 REPO="$PWD"
 command -v mmdebstrap >/dev/null && { echo "mmdebstrap is installed: this check would build"; exit 1; }
 sudo useradd --system --no-create-home ai 2>/dev/null
 cat >step.sh <<'EOF'
 set -uo pipefail
+umask 022
 DATA=$1 REPO=$2 what=$3
 log() { echo "log: $*"; }
 die() { echo "die: $*"; exit 1; }
