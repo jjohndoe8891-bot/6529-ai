@@ -747,6 +747,8 @@ impl Live {
 struct ExitLink {
     net: std::sync::Weak<Net>,
     peer: PeerId,
+    /// What the proxy sends the session's connections out through.
+    to: Arc<crate::network_offers::NetExit>,
 }
 
 /// A tunnel opened for a session that is still starting.
@@ -754,7 +756,7 @@ struct OpenedExit {
     net: Arc<Net>,
     peer: PeerId,
     client: String,
-    policy: serde_json::Value,
+    to: Arc<crate::network_offers::NetExit>,
 }
 
 /// The policy the internet access provider's proxy applies to a session's
@@ -1759,7 +1761,8 @@ impl HostOffer {
             .await
             .map_err(|e| HostFail::Unavailable(format!("the internet access provider {peer}: {e}")))?;
         log::info!("session {id}: its connections leave through {peer}, which knows it as {client}");
-        Ok(Some(OpenedExit { net, peer, client, policy: far }))
+        let to = Arc::new(crate::network_offers::NetExit::new(&net, peer, id.as_str(), far));
+        Ok(Some(OpenedExit { net, peer, client, to }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1852,8 +1855,7 @@ impl HostOffer {
                 let mut reg = ClientRegistration::with_source(client.clone(), net.guest_ip.into(), req.policy.clone())
                     .with_routes(req.routes.clone());
                 if let Some(x) = exit {
-                    let to = crate::network_offers::NetExit::new(&x.net, x.peer, id.as_str(), x.policy.clone());
-                    reg = reg.with_exit(Arc::new(to));
+                    reg = reg.with_exit(x.to.clone());
                 }
                 if let Err(err) = e.egress.register(reg) {
                     lock(&self.pool).release(index);
@@ -1907,7 +1909,7 @@ impl HostOffer {
             lock(&self.pool).release(index);
             return Err(e.into());
         }
-        let exit = exit.map(|x| ExitLink { net: Arc::downgrade(&x.net), peer: x.peer });
+        let exit = exit.map(|x| ExitLink { net: Arc::downgrade(&x.net), peer: x.peer, to: x.to.clone() });
         let routes = match (recorder, &client) {
             (Some(e), Some(c)) => e.egress.client_routes(c).unwrap_or_default(),
             _ => Vec::new(),
@@ -2082,6 +2084,7 @@ impl HostOffer {
             }
             live.routes = routes.clone();
         }
+        let lists_given = change.allow.is_some() || change.deny.is_some();
         if let Some(allow) = change.allow {
             live.policy.allow = Some(allow);
         }
@@ -2101,6 +2104,16 @@ impl HostOffer {
                 live.routes = e.egress.client_routes(c).unwrap_or_default();
             }
         }
+        // The other provider's proxy checks the lists too.
+        if let Some(exit) = live.exit.as_ref().filter(|_| lists_given) {
+            exit.to.update(far_policy(&live.policy)).await.map_err(|e| {
+                HostFail::Unavailable(format!(
+                    "the lists changed on this computer, but not at the internet access provider {}: {e}; send them \
+                     again",
+                    exit.peer
+                ))
+            })?;
+        }
         Ok(view(&live))
     }
 
@@ -2109,15 +2122,17 @@ impl HostOffer {
     /// the offer stopped. Its policy is the one it has now, without TLS
     /// recording, since its sandbox can't take the authority partway.
     fn register(&self, live: &mut Live, e: &EgressOffer) -> Result<(), HostFail> {
-        if live.exit.is_some() {
-            return Ok(());
-        }
         let client = run_client(live.session.record(), live.session.id())?;
         // The session's view says so too.
         live.policy.record_tls = false;
-        let reg =
+        let mut reg =
             ClientRegistration::with_source(client.clone(), live.session.net().guest_ip.into(), live.policy.clone())
                 .with_routes(live.routes.clone());
+        // A session that leaves through another provider still does: never
+        // from this computer's own address.
+        if let Some(exit) = &live.exit {
+            reg = reg.with_exit(exit.to.clone());
+        }
         e.egress.register(reg).map_err(|err| HostFail::Invalid(err.to_string()))?;
         live.egress = Some(client);
         Ok(())
@@ -2424,8 +2439,7 @@ impl HostOffer {
                 let mut reg = ClientRegistration::with_source(client.clone(), s.net.guest_ip.into(), s.policy.clone())
                     .with_routes(s.routes.clone());
                 if let Some(x) = &exit {
-                    let to = crate::network_offers::NetExit::new(&x.net, x.peer, id.as_str(), x.policy.clone());
-                    reg = reg.with_exit(Arc::new(to));
+                    reg = reg.with_exit(x.to.clone());
                 }
                 if let Err(err) = e.egress.register(reg) {
                     if let Some(x) = &exit {
@@ -2482,7 +2496,7 @@ impl HostOffer {
             policy: s.policy.clone(),
             remote: None,
             checkpoint_key: self.owner_key,
-            exit: exit.map(|x| ExitLink { net: Arc::downgrade(&x.net), peer: x.peer }),
+            exit: exit.map(|x| ExitLink { net: Arc::downgrade(&x.net), peer: x.peer, to: x.to.clone() }),
             routes,
             app_key: s.app_key,
             time_limit_secs: s.time_limit_secs,

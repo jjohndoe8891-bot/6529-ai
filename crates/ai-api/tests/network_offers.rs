@@ -693,6 +693,126 @@ async fn a_sessions_request_leaves_through_another_providers_proxy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A session on a VM host with internet access, leaving through another
+/// provider's proxy when `through_provider`, and a connection to a site as
+/// the VM host's proxy makes it for the session.
+struct SessionWithAccess {
+    dir: PathBuf,
+    site: SocketAddr,
+    exit_proxy: Arc<EgressOffer>,
+    _exit: Computer,
+    vm_proxy: Arc<EgressOffer>,
+    vm_host: Computer,
+    id: String,
+    client: ClientId,
+}
+
+impl SessionWithAccess {
+    async fn new(tag: &str, through_provider: bool, allow: &str) -> SessionWithAccess {
+        let dir = temp_dir(tag);
+        let exit_offers = Offers::new();
+        let exit_proxy = egress(&dir.join("exit")).await;
+        exit_offers.set_state(Offer::InternetAccess, OfferState::Running { detail: None });
+        exit_offers.set_egress(Some(exit_proxy.clone()));
+        let exit = computer(exit_offers, vec![]).await;
+        exit.provide(&["internet-access"]);
+        let vm_offers = Offers::new();
+        let vm_proxy = vm_offer(&dir.join("vm"), &vm_offers).await;
+        let vm_host = computer(vm_offers, vec![exit.addr()]).await;
+        let exit_peer = vm_host.wait_for("internet-access").await;
+        let site = site().await;
+        let mut body = session_body();
+        body["policy"] = json!({"allow": [allow]});
+        if through_provider {
+            body["policy"]["egress_provider"] = json!(exit_peer);
+        }
+        let (status, view) = vm_host.post("/ai/v1/vm/sessions", body).await;
+        assert_eq!(status, 201, "{view}");
+        let id = view["id"].as_str().unwrap().to_string();
+        let client = ClientId::new(view["record"]["egress_log"].as_str().unwrap()).unwrap();
+        SessionWithAccess { dir, site, exit_proxy, _exit: exit, vm_proxy, vm_host, id, client }
+    }
+
+    async fn connect(&self) -> Result<(), String> {
+        let c = self.vm_proxy.egress.open_connection(&self.client, "127.0.0.1", self.site.port()).await;
+        c.map(drop).map_err(|e| format!("{} {}", e.status, e.message))
+    }
+
+    /// Whether the other provider's proxy has the session as its client.
+    fn known_at_the_provider(&self) -> bool {
+        !self.exit_proxy.egress.clients().is_empty()
+    }
+
+    /// Internet access on the VM host turned off and on again, as the
+    /// service's switch does it.
+    async fn restart_internet_access(&self, change_while_off: Option<&str>) {
+        let host = self.vm_host.offers.host().unwrap();
+        self.vm_host.offers.set_egress(None);
+        self.vm_proxy.egress.unregister_all();
+        if let Some(allow) = change_while_off {
+            self.change_allow(allow).await;
+        }
+        self.vm_host.offers.set_egress(Some(self.vm_proxy.clone()));
+        host.register_all(&self.vm_proxy).await;
+    }
+
+    async fn change_allow(&self, allow: &str) {
+        let path = format!("/ai/v1/vm/sessions/{}/internet", self.id);
+        let (status, view) = self.vm_host.post(&path, json!({"allow": [allow]})).await;
+        assert_eq!(status, 200, "{view}");
+    }
+}
+
+async fn access_outlasts_a_restart(tag: &str, through_provider: bool) {
+    let s = SessionWithAccess::new(tag, through_provider, "127.0.0.1").await;
+    assert_eq!(s.connect().await, Ok(()));
+    s.restart_internet_access(None).await;
+    assert_eq!(s.connect().await, Ok(()));
+    // Still through the provider, never from the VM host's own address.
+    assert_eq!(s.known_at_the_provider(), through_provider);
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[tokio::test]
+async fn a_session_through_another_provider_keeps_its_access_when_internet_access_restarts() {
+    access_outlasts_a_restart("restart-exit", true).await;
+}
+
+#[tokio::test]
+async fn a_session_through_this_computer_keeps_its_access_when_internet_access_restarts() {
+    access_outlasts_a_restart("restart-here", false).await;
+}
+
+async fn a_host_added_later_is_reached(tag: &str, through_provider: bool, while_off: bool) {
+    let s = SessionWithAccess::new(tag, through_provider, "only.invalid").await;
+    assert!(s.connect().await.is_err());
+    if while_off {
+        s.restart_internet_access(Some("127.0.0.1")).await;
+    } else {
+        s.change_allow("127.0.0.1").await;
+    }
+    assert_eq!(s.connect().await, Ok(()));
+    // A host taken off again is refused.
+    s.change_allow("only.invalid").await;
+    assert!(s.connect().await.is_err());
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[tokio::test]
+async fn a_host_added_later_is_reached_through_another_provider() {
+    a_host_added_later_is_reached("add-exit", true, false).await;
+}
+
+#[tokio::test]
+async fn a_host_added_later_is_reached_through_this_computer() {
+    a_host_added_later_is_reached("add-here", false, false).await;
+}
+
+#[tokio::test]
+async fn a_host_added_while_internet_access_is_off_is_reached_through_another_provider() {
+    a_host_added_later_is_reached("add-off", true, true).await;
+}
+
 /// Asks `check` every 100 ms, for up to 10 seconds, until it has an answer.
 async fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     for _ in 0..100 {

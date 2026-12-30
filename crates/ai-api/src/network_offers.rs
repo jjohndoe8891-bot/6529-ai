@@ -339,13 +339,44 @@ pub struct NetExit {
     net: Weak<Net>,
     peer: PeerId,
     session: String,
-    policy: Value,
+    policy: Mutex<ExitPolicy>,
     name: String,
+}
+
+/// The session's lists and limits as its exit should have them, and as it
+/// was last given them.
+struct ExitPolicy {
+    wanted: Value,
+    given: Value,
 }
 
 impl NetExit {
     pub fn new(net: &Arc<Net>, peer: PeerId, session: &str, policy: Value) -> NetExit {
+        let policy = Mutex::new(ExitPolicy { wanted: policy.clone(), given: policy });
         NetExit { net: Arc::downgrade(net), peer, session: session.to_string(), policy, name: peer.to_string() }
+    }
+
+    /// Gives the provider `policy` when it has another, by opening the
+    /// tunnel again, which closes the connections open through it. After a
+    /// failure the next call, or the next reopening, sends it again.
+    pub async fn update(&self, policy: Value) -> Result<(), RemoteError> {
+        {
+            let mut held = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+            held.wanted = policy;
+            if held.wanted == held.given {
+                return Ok(());
+            }
+        }
+        let net =
+            self.net.upgrade().ok_or_else(|| RemoteError::Unreachable("the network is off on this computer".into()))?;
+        self.open(&net).await
+    }
+
+    async fn open(&self, net: &Net) -> Result<(), RemoteError> {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner()).wanted.clone();
+        net.egress_open(self.peer, &self.session, policy.clone()).await?;
+        self.policy.lock().unwrap_or_else(|e| e.into_inner()).given = policy;
+        Ok(())
     }
 }
 
@@ -377,7 +408,7 @@ impl Exit for NetExit {
                 // The provider's internet access offer started again since
                 // the tunnel opened: open it again, once.
                 Err(RemoteError::Failed { status: Some(ai_net::egress::STATUS_NOT_OPEN), .. }) => {
-                    net.egress_open(self.peer, &self.session, self.policy.clone()).await.map_err(connect_error)?;
+                    self.open(&net).await.map_err(connect_error)?;
                     net.egress_connect(self.peer, &self.session, host, port).await.map_err(connect_error)?
                 }
                 other => other.map_err(connect_error)?,
