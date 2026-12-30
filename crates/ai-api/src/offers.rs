@@ -2798,13 +2798,15 @@ impl HostOffer {
             // An exec holds the read lock, a checkpoint or a suspend the
             // write lock: either way a call is in flight.
             let busy_call = live.try_write().is_err();
-            let live = live.read().await;
+            let Ok(live) = live.try_read() else { continue };
             let Some(policy) = live.sleep.as_ref() else { continue };
             if live.session.state() != SessionState::Running {
                 continue;
             }
             let id = live.session.id().clone();
-            candidates.push((live.last_call(), id.clone()));
+            if !busy_call {
+                candidates.push((live.last_call(), id.clone()));
+            }
             let Some(idle_secs) = policy.idle_secs else { continue };
             let Some(cpu) = live.session.cpu_usage_us() else { continue };
             let activity = egress.map(|e| e.egress.connection_activity(live.session.net().guest_ip.into()));
