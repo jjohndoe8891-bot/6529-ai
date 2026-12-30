@@ -3,9 +3,10 @@
 # build, a second one, an old cache, and builds stopped in the kernel compile.
 # Never run this on a machine you want to keep.
 set -uo pipefail
+umask 022
 [ "${GITHUB_ACTIONS:-}" = true ] || { echo "only on a throwaway GitHub runner"; exit 1; }
 say() { printf '\n##### %s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
-R() { sudo env PATH="$PATH" HOME="$HOME" "$@"; }
+R() { sudo env PATH="$PATH" HOME="$HOME" sh -c 'umask 022; exec env "$@"' sh "$@"; }
 B="$PWD/deploy/guest/build.sh"
 dev_state() {
   echo "host /dev/null: $(stat -c '%F %t:%T' /dev/null), entries in /dev: $(ls /dev | wc -l)"
@@ -16,6 +17,7 @@ left() { # folder -> build processes still alive, and the build root's dev
   echo "entries in $1/work/builder/dev: $(sudo ls "$1/work/builder/dev" 2>/dev/null | wc -l)"
 }
 
+echo "umask: $(umask), under sudo: $(sudo sh -c umask)"
 say "unit tests"
 python3 --version
 python3 -I -B -m unittest discover -s scripts -p test_guest_guard.py 2>&1 | tail -5
@@ -28,12 +30,12 @@ echo "apt rc=$?"; rustup show active-toolchain 2>&1 | tail -1
 dev_state
 
 say "OLD CACHE: folders as an earlier build left them (no marker)"
-sudo mkdir -p /srv/old/out /srv/old/work/cache /srv/old/work/builder/build
+sudo install -d -m 755 /srv/old/out /srv/old/work/cache /srv/old/work/builder/build
 echo old | sudo tee /srv/old/out/vmlinux >/dev/null
 R WORK=/srv/old/work "$B" /srv/old/out; echo "rc=$?"
 
 say "FULL build"
-sudo mkdir -p /srv/full
+sudo install -d -m 755 /srv/full
 s=$(date +%s); R WORK=/srv/full/work "$B" /srv/full/out 2>&1 | tail -25; echo "rc=${PIPESTATUS[0]} seconds=$(( $(date +%s) - s ))"
 sudo sha256sum /srv/full/out/* 2>/dev/null | tee sums1.txt
 dev_state; left /srv/full
@@ -45,7 +47,7 @@ dev_state
 
 for sig in TERM INT KILL; do
   say "STOP with $sig in the kernel compile"
-  d=/srv/stop-$sig; sudo mkdir -p "$d"
+  d=/srv/stop-$sig; sudo install -d -m 755 "$d"
   R WORK="$d/work" "$B" "$d/out" >"stop-$sig.log" 2>&1 & job=$!
   for _ in $(seq 1 900); do
     pgrep -f 'cc1 ' >/dev/null && sudo test -f "$d/work/kernel-build.log" && break
