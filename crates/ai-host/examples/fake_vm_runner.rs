@@ -6,7 +6,8 @@
 //! `{"event":"started"}` on its standard output, and an exit when its
 //! standard input closes or the guest powers off. A kernel whose file name
 //! ends in `refuse-me` makes it refuse the config, as the runner refuses
-//! one past its limits.
+//! one past its limits. The line `sleep` on standard input saves a
+//! stand-in state file and ends it, as it does the runner.
 
 fn main() {
     #[cfg(unix)]
@@ -131,8 +132,12 @@ mod unix {
         let _ = std::fs::remove_file(&config.vsock_socket);
         let listener = UnixListener::bind(&config.vsock_socket).unwrap();
         // The parent closes standard input to stop the VM.
-        thread::spawn(|| {
-            let _ = io::copy(&mut io::stdin(), &mut io::sink());
+        let state = config.state_file.clone();
+        thread::spawn(move || {
+            if io::stdin().lines().map_while(Result::ok).any(|line| line == "sleep") {
+                std::fs::write(&state, "memory").unwrap();
+                event(r#"{"event":"slept"}"#);
+            }
             std::process::exit(0);
         });
         event(r#"{"event":"started"}"#);

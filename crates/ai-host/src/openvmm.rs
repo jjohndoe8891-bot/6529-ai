@@ -352,6 +352,10 @@ mod windows {
             "openvmm"
         }
 
+        fn remove_left(&self, holds: &dyn Fn(&SessionId) -> bool) {
+            crate::sleep::remove_left_sessions(&self.config.sessions_dir, holds);
+        }
+
         fn create<'a>(
             &'a self,
             spec: &'a SessionSpec,

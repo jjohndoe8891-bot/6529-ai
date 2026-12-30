@@ -1113,8 +1113,19 @@ impl HostOffer {
         backends.get(&offer).map(|b| ai_host::isolation(b.backend.name()))
     }
 
-    /// Lets `offer` take sessions, on `backend`.
+    /// Lets `offer` take sessions, on `backend`, once the folders that a
+    /// run before left there are gone.
     pub fn add_backend(&self, offer: Offer, backend: HostBackend) {
+        {
+            // A create or a wake reserves its ID under both locks before
+            // it makes a folder, so none is made while these are held. The
+            // other offer's sessions can be in the same folder.
+            let sessions = lock(&self.sessions);
+            let reserved = lock(&self.reserved);
+            backend.backend.remove_left(&|id| {
+                sessions.keys().chain(reserved.keys()).any(|k| k.same_folder(id)) || asleep::exists(&self.asleep, id)
+            });
+        }
         self.backends.write().unwrap_or_else(|e| e.into_inner()).insert(offer, backend);
     }
 

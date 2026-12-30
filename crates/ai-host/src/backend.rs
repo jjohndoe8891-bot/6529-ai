@@ -214,6 +214,15 @@ pub trait Backend: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    /// Removes the folders of sessions that a run before left without a
+    /// clean stop, when an offer starts. `holds` names the sessions that
+    /// the service runs, starts or keeps asleep, whose folders stay. A
+    /// backend on Linux leaves this to the sandbox helper, which has mounts
+    /// and cgroups to undo first.
+    fn remove_left(&self, holds: &dyn Fn(&SessionId) -> bool) {
+        let _ = holds;
+    }
+
     /// The CPU time, in microseconds, that the session's sandbox has used
     /// since it last started or woke, as the host counts it, so the
     /// session can't fake it. `None` where the backend can't tell.

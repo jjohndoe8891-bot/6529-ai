@@ -25,6 +25,9 @@
 //
 // It prints one JSON line on standard output for each event: started,
 // stopped, slept, or an error. Closing its standard input stops the VM.
+// `preparing` comes before anything else, and `resuming` just before a
+// restored guest runs on, so the service knows whether a restore that
+// failed ran the guest.
 //
 // A config that names a `state_file` makes the VM one that can sleep, on
 // macOS 14 or later: it gets a machine identifier, kept in
@@ -454,6 +457,7 @@ final class Runner: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDe
       if let error {
         self.fail("the VM's state didn't restore from \(self.config.restoreFile): \(error.localizedDescription)")
       }
+      event(["event": "resuming"])
       self.vm.resume { result in
         switch result {
         case .success:
@@ -610,6 +614,7 @@ func load(_ path: String) -> VmConfig {
 }
 
 func run(_ path: String) -> Never {
+  event(["event": "preparing"])
   let config = load(path)
   let runner = Runner(config)
   signal(SIGPIPE, SIG_IGN)

@@ -1001,3 +1001,197 @@ async fn turning_the_vm_offer_off_ends_its_sessions() {
     assert_eq!(status, 201, "on again: {v}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Runs nothing: records each command, and answers as a `runsc` whose
+/// container runs.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+struct CommandLog(Arc<Mutex<Vec<String>>>);
+
+#[cfg(target_os = "linux")]
+impl ai_host::Runner for CommandLog {
+    fn run<'a>(
+        &'a self,
+        cmd: &'a ai_host::HostCommand,
+        _: &'a [u8],
+        _: Option<Duration>,
+    ) -> BoxFuture<'a, std::io::Result<ai_host::runner::CommandOutput>> {
+        self.0.lock().unwrap().push(cmd.shell_line());
+        Box::pin(async move {
+            if cmd.args.iter().any(|a| a == "wait") {
+                std::future::pending::<()>().await;
+            }
+            let stdout = br#"{"status":"running"}"#.to_vec();
+            Ok(ai_host::runner::CommandOutput { code: Some(0), stdout, ..Default::default() })
+        })
+    }
+}
+
+/// The commands that ending a sleeping session runs while another session
+/// runs, after the service started again with its sessions in `range`, and
+/// the running session's link.
+#[cfg(target_os = "linux")]
+async fn ends_a_sleeper_beside_a_running_session(tag: &str, range: SessionRange) -> (Vec<String>, String) {
+    let dir = temp_dir(tag);
+    let images = dir.join("images");
+    std::fs::create_dir_all(images.join("rootfs")).unwrap();
+    let log = CommandLog::default();
+    let host = |range: SessionRange| {
+        let sessions_dir = dir.join("sessions").to_string_lossy().into_owned();
+        let config = ai_host::GvisorConfig { sessions_dir, stop_grace_ms: 0, ..Default::default() };
+        let vm = HostBackend {
+            backend: Arc::new(ai_host::GvisorBackend::new(config, log.clone())),
+            max: max_limits(),
+            images: images.clone(),
+            max_sessions: 4,
+            helper: None,
+        };
+        Arc::new(HostOffer::new(BTreeMap::from([(Offer::Vm, vm)]), dir.join("checkpoints"), range, range.proxy()))
+    };
+    let session = |id: &str| -> ai_api::offers::CreateSession {
+        serde_json::from_value(json!({
+            "id": id, "image": {"digest": digest(), "path": "rootfs"},
+            "process": {"argv": ["sleep", "3600"]}, "sleep": {}
+        }))
+        .unwrap()
+    };
+    let (sleeper, runs) = (SessionId::new("sleeper").unwrap(), SessionId::new("runs").unwrap());
+
+    let before = host(SessionRange::DEFAULT);
+    let offers = Offers::new();
+    offers.set_host(Some(before.clone()));
+    offers.start_local(&before, session("sleeper"), None, None).await.unwrap();
+    before.sleep(&sleeper, None, None).await.unwrap();
+
+    let after = host(range);
+    offers.set_host(Some(after.clone()));
+    offers.start_local(&after, session("runs"), None, None).await.unwrap();
+    let added = log.0.lock().unwrap().iter().rev().find(|l| l.starts_with("ip link add ")).cloned().unwrap();
+    let link = added.split(' ').nth(3).unwrap().to_string();
+    log.0.lock().unwrap().clear();
+    after.stop(&sleeper, None).await.unwrap();
+    let commands = std::mem::take(&mut *log.0.lock().unwrap());
+    assert!(!dir.join("sessions").join("sleeper").exists(), "the sleeper's files go");
+
+    // The running session's own end still takes its link down.
+    after.stop(&runs, None).await.unwrap();
+    assert!(log.0.lock().unwrap().contains(&format!("ip link del {link}")));
+    let _ = std::fs::remove_dir_all(dir);
+    (commands, link)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ending_a_session_asleep_in_another_range_leaves_a_running_sessions_link() {
+    let other: SessionRange = "172.30.0.0/16".parse().unwrap();
+    let (commands, link) = ends_a_sleeper_beside_a_running_session("asleep-other-range", other).await;
+    assert_eq!(link, "v6529h0", "the sleeper of another range holds no slot");
+    assert!(!commands.iter().any(|c| c.contains(&link)), "{commands:#?}");
+    assert!(!commands.iter().any(|c| c.contains("ai6529-0")), "{commands:#?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ending_a_session_asleep_in_the_same_range_leaves_a_running_sessions_link() {
+    let (commands, link) = ends_a_sleeper_beside_a_running_session("asleep-same-range", SessionRange::DEFAULT).await;
+    assert_eq!(link, "v6529h1", "the sleeper keeps its slot");
+    assert!(!commands.iter().any(|c| c.contains(&link)), "{commands:#?}");
+}
+
+/// The VM offer goes on over a folder of sessions on a Mac, whose backend
+/// makes a session's folder without booting it. `left` is a session of a
+/// run that ended without a clean stop. Returns the names left in the
+/// folder.
+#[cfg(unix)]
+async fn sessions_after_the_offer_starts(tag: &str, left: bool) -> Vec<String> {
+    use ai_host::vz::{NoEgress, VzBackend, VzConfig};
+    let dir = temp_dir(tag);
+    let images = dir.join("images");
+    let sessions = dir.join("sessions");
+    std::fs::create_dir_all(images.join("rootfs")).unwrap();
+    for file in ["runner", "Image", "rootfs.ext4"] {
+        std::fs::write(dir.join(file), file).unwrap();
+    }
+    let text = |p: PathBuf| p.to_string_lossy().into_owned();
+    let vz = || {
+        let config = VzConfig {
+            runner: text(dir.join("runner")),
+            kernel: text(dir.join("Image")),
+            sessions_dir: text(sessions.clone()),
+            // A socket's path has to be short.
+            sockets_dir: format!("/tmp/{tag}-{}", std::process::id()),
+            ..VzConfig::default()
+        };
+        VzBackend::new(config, Arc::new(NoEgress))
+    };
+    let range = SessionRange::DEFAULT;
+    let spec = |id: &str| -> SessionSpec {
+        let mut spec: SessionSpec =
+            serde_json::from_str(include_str!("../../ai-host/tests/fixtures/work-session.spec.json")).unwrap();
+        spec.id = SessionId::new(id).unwrap();
+        spec.image.path = text(dir.join("rootfs.ext4"));
+        spec
+    };
+    let before = vz();
+    let mut ids = vec!["sleeps", "sleeps-in-a-later-format"];
+    if left {
+        ids.push("left");
+    }
+    for (slot, id) in ids.iter().enumerate() {
+        before.create(&spec(id), &SessionNet::for_index(range, slot as u16, range.proxy()), None).await.unwrap();
+    }
+    let record = json!({
+        "format": 1, "backend": "vz", "spec": spec("sleeps"),
+        "net": SessionNet::for_index(range, 0, range.proxy()),
+        "info": {"generation": 1, "sleptMs": 1, "diskBytes": 0, "memoryBytes": 0, "memoryKeptBytes": 0, "tookMs": 0}
+    });
+    let _: ai_host::backend::SleepRecord = serde_json::from_value(record.clone()).unwrap();
+    std::fs::write(sessions.join("sleeps/sleep.json"), record.to_string()).unwrap();
+    std::fs::write(sessions.join("sleeps-in-a-later-format/sleep.json"), r#"{"format": 9}"#).unwrap();
+    // The person's own folder, where `workspaces_dir` names a shared one.
+    std::fs::create_dir_all(sessions.join("photos")).unwrap();
+    // The run ends here.
+    drop(before);
+
+    let backend = |backend: Arc<dyn Backend>| HostBackend {
+        backend,
+        max: max_limits(),
+        images: images.clone(),
+        max_sessions: 4,
+        helper: None,
+    };
+    let host = Arc::new(HostOffer::new(BTreeMap::new(), dir.join("checkpoints"), range, range.proxy()));
+    host.add_backend(Offer::Vm, backend(Arc::new(FakeBackend::default())));
+    let offers = Offers::new();
+    offers.set_host(Some(host.clone()));
+    let runs: ai_api::offers::CreateSession = serde_json::from_value(json!({
+        "id": "runs", "image": {"digest": digest(), "path": "rootfs"}, "process": {"argv": ["sleep", "3600"]}
+    }))
+    .unwrap();
+    offers.start_local(&host, runs, None, None).await.unwrap();
+    std::fs::create_dir_all(sessions.join("runs")).unwrap();
+    std::fs::write(sessions.join("runs/workspace.img"), "work").unwrap();
+    // The other offer starts beside the running session.
+    host.add_backend(Offer::Hosting, backend(Arc::new(vz())));
+
+    let mut names: Vec<String> =
+        std::fs::read_dir(&sessions).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    let _ = std::fs::remove_dir_all(format!("/tmp/{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(dir);
+    names
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_offers_start_removes_the_session_folders_a_crash_left() {
+    let names = sessions_after_the_offer_starts("left-crash", true).await;
+    assert_eq!(names, ["photos", "runs", "sleeps", "sleeps-in-a-later-format"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_offers_start_keeps_running_and_sleeping_sessions_and_other_folders() {
+    let names = sessions_after_the_offer_starts("left-none", false).await;
+    assert_eq!(names, ["photos", "runs", "sleeps", "sleeps-in-a-later-format"]);
+}

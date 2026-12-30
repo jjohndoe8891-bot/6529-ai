@@ -4,6 +4,7 @@
 //! session again after either starts anew.
 
 use crate::backend::{SessionPaths, SleepRecord};
+use crate::spec::SessionId;
 
 /// The sleep's record, beside its files.
 pub fn record_path(paths: &SessionPaths) -> String {
@@ -36,17 +37,44 @@ pub fn read_record(paths: &SessionPaths) -> Option<SleepRecord> {
 pub fn write_record(paths: &SessionPaths, record: &SleepRecord) -> std::io::Result<()> {
     let path = record_path(paths);
     let tmp = format!("{path}.tmp");
+    write_flushed(&tmp, record)?;
+    put_in_place(paths, &tmp)
+}
+
+fn write_flushed(file: &str, record: &SleepRecord) -> std::io::Result<()> {
     let body = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        std::io::Write::write_all(&mut f, &body)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path)?;
+    let mut f = std::fs::File::create(file)?;
+    std::io::Write::write_all(&mut f, &body)?;
+    f.sync_all()
+}
+
+fn put_in_place(paths: &SessionPaths, file: &str) -> std::io::Result<()> {
+    std::fs::rename(file, record_path(paths))?;
     if let Ok(dir) = std::fs::File::open(&paths.dir) {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+fn held_path(paths: &SessionPaths) -> String {
+    format!("{}.held", record_path(paths))
+}
+
+/// Writes a coming sleep's record beside the session's own, for a backend
+/// whose VM ends with the save: a write the disk has no room for then
+/// fails while the session still runs. It counts for nothing until
+/// [`keep_held_record`].
+pub fn hold_record(paths: &SessionPaths, record: &SleepRecord) -> std::io::Result<()> {
+    write_flushed(&held_path(paths), record)
+}
+
+/// Makes the held record the session's: a rename, which writes no file.
+pub fn keep_held_record(paths: &SessionPaths) -> std::io::Result<()> {
+    put_in_place(paths, &held_path(paths))
+}
+
+pub fn drop_held_record(paths: &SessionPaths) {
+    let _ = std::fs::remove_file(held_path(paths));
 }
 
 /// Whether the session's folder holds a sleep that hasn't woken: then
@@ -54,6 +82,32 @@ pub fn write_record(paths: &SessionPaths, record: &SleepRecord) -> std::io::Resu
 /// holds half in memory.
 pub fn sleeping(paths: &SessionPaths) -> bool {
     read_record(paths).is_some_and(|r| r.woken_ms.is_none())
+}
+
+/// Removes the session folders in `sessions_dir` that no session has any
+/// more: folders named by a session's ID that hold a VM's workspace image.
+/// One that `holds` claims stays, and so does one with a sleep's record,
+/// unless this build reads the record and the sleep has woken.
+pub fn remove_left_sessions(sessions_dir: &str, holds: &dyn Fn(&SessionId) -> bool) {
+    let Ok(entries) = std::fs::read_dir(sessions_dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(id) = SessionId::new(&entry.file_name().to_string_lossy()) else { continue };
+        let dir = entry.path();
+        // A link to a folder is none of a session's.
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) || !dir.join("workspace.img").is_file() || holds(&id) {
+            continue;
+        }
+        let paths = SessionPaths::new(sessions_dir, &id);
+        let recorded = std::fs::symlink_metadata(record_path(&paths));
+        let no_record = recorded.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !no_record && read_record(&paths).is_none_or(|r| r.woken_ms.is_none()) {
+            continue;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => log::info!("removed {}, which a run before left", dir.display()),
+            Err(e) => log::warn!("cannot remove {}, which a run before left: {e}", dir.display()),
+        }
+    }
 }
 
 /// Bytes of the disk a file, or a folder's files, hold: their blocks,

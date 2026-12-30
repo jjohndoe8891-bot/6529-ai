@@ -365,9 +365,17 @@ impl GvisorConfig {
     }
 
     pub fn plan_destroy(&self, id: &SessionId, net: &SessionNet) -> Vec<Step> {
+        let mut steps = self.plan_destroy_asleep(id);
+        steps.splice(1..1, privileged::netns_down(net));
+        steps
+    }
+
+    /// Ends a sleeping session. Its sleep took its network down, and a
+    /// session that runs in another range now may have a namespace and a
+    /// link of the same names, which go by the slot alone.
+    pub fn plan_destroy_asleep(&self, id: &SessionId) -> Vec<Step> {
         let p = self.paths(id);
         let mut steps = vec![Step::try_run(self.delete_cmd(id))];
-        steps.extend(privileged::netns_down(net));
         steps.extend(privileged::unmount_workspace(&p.workspace_mount));
         steps.push(Step::RemoveDir { path: p.dir });
         steps
@@ -757,7 +765,12 @@ mod linux {
         fn destroy<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<(), HostError>> {
             Box::pin(async move {
                 let s = self.known(id)?;
-                execute(self.runner.as_ref(), &self.config.plan_destroy(id, &s.net)).await?;
+                let steps = if sleeping(&self.config.paths(id)) {
+                    self.config.plan_destroy_asleep(id)
+                } else {
+                    self.config.plan_destroy(id, &s.net)
+                };
+                execute(self.runner.as_ref(), &steps).await?;
                 self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
                 self.free_gpu(id);
                 Ok(())

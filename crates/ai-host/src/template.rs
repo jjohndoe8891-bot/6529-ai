@@ -40,6 +40,9 @@ use crate::workspace::hex;
 pub const TEMPLATES_DIR: &str = ".templates";
 /// Where the warm pool's VMs work, without the jailer.
 pub const POOL_DIR: &str = ".pool";
+/// And the folders of VMs without the jailer whose session's own folder
+/// has too long a path for their sockets.
+pub const VM_DIR: &str = ".vm";
 /// A template's files, in its folder.
 pub const STATE: &str = "template.vmstate";
 pub const MEMORY: &str = "template.memory";

@@ -112,6 +112,10 @@ pub fn instance_id(id: &SessionId) -> String {
     id.as_str().replace('_', "-")
 }
 
+/// Linux takes Unix socket paths up to 107 bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAX_SOCKET_PATH: usize = 107;
+
 /// The guest's vsock context ID. Each VM has its own vsock device, so
 /// every guest can use the same one.
 pub const GUEST_CID: u32 = 3;
@@ -367,7 +371,15 @@ impl FirecrackerConfig {
     /// pool), the VM's folder when it is another, and the session's folder.
     pub fn plan_destroy(&self, id: &SessionId, net: &SessionNet, vm_cgroup: &str, vm_dir: Option<&str>) -> Vec<Step> {
         let mut steps = self.tap_down(net);
-        steps.extend(privileged::cgroup_down(id.as_str()));
+        steps.extend(self.plan_destroy_asleep(id, vm_cgroup, vm_dir));
+        steps
+    }
+
+    /// Ends a sleeping session. Its sleep took its tap device down, and a
+    /// session that runs in another range now may have one of the same
+    /// name, which goes by the slot alone.
+    pub fn plan_destroy_asleep(&self, id: &SessionId, vm_cgroup: &str, vm_dir: Option<&str>) -> Vec<Step> {
+        let mut steps = privileged::cgroup_down(id.as_str());
         if vm_cgroup != id.as_str() {
             steps.extend(privileged::cgroup_down(vm_cgroup));
         }
@@ -857,7 +869,10 @@ mod linux {
         }
 
         /// The folder a session's VM works in when it isn't from the warm
-        /// pool.
+        /// pool: without the jailer the session's own, unless a long ID
+        /// makes the sockets' paths longer than the kernel takes. Then it
+        /// is one with a short name, which links to the session's files and
+        /// goes when the VM does.
         fn session_folder(&self, id: &SessionId, net: &SessionNet) -> VmFolder {
             match self.jailer() {
                 Some(j) => {
@@ -869,12 +884,20 @@ mod linux {
                         jail: Some(jail),
                     }
                 }
-                None => VmFolder {
-                    root: self.config.paths(id).dir,
-                    cgroup: id.as_str().to_string(),
-                    jail: None,
-                    own_dir: None,
-                },
+                None => {
+                    let own = VmFolder {
+                        root: self.config.paths(id).dir,
+                        cgroup: id.as_str().to_string(),
+                        jail: None,
+                        own_dir: None,
+                    };
+                    if own.api_socket().len() <= MAX_SOCKET_PATH {
+                        return own;
+                    }
+                    let dir = self.config.dir(template::VM_DIR);
+                    let short = format!("{dir}/{}", jailer::session_jail_id(id));
+                    VmFolder { root: short.clone(), own_dir: Some(short), ..own }
+                }
             }
         }
 
@@ -907,6 +930,15 @@ mod linux {
         /// the folder first. It refuses a folder a live VM holds.
         async fn spawn(&self, folder: &VmFolder, launch: Launch<'_>, prepare: Vec<Step>) -> Result<VmProc, HostError> {
             let Launch { name, limits, log } = launch;
+            // The API socket's is the longest of the VM's socket paths.
+            let socket = folder.api_socket();
+            if socket.len() > MAX_SOCKET_PATH {
+                return Err(HostError::Invalid(format!(
+                    "{name}'s socket {socket} is {} bytes long, over the {MAX_SOCKET_PATH} Linux takes; a sessions \
+                     folder with a shorter path fixes it",
+                    socket.len()
+                )));
+            }
             if let Some(why) = held(folder).await {
                 return Err(HostError::Invalid(format!("{name} can't start in {}: {why}", folder.root)));
             }
@@ -1432,6 +1464,7 @@ mod linux {
         /// command, from a warm pool's guest, a template, or a boot, the
         /// first that works. Starts none of the session's own processes.
         async fn bring_up(&self, s: &Session) -> Result<VmProc, HostError> {
+            self.leave_pool_folder(s).await;
             if let Some(t) = self.core.template_for(&s.spec, &s.net) {
                 if let Some(p) = self.core.take_pooled(&t) {
                     self.core.clone().fill_pool(t.clone(), s.spec.limits);
@@ -1530,6 +1563,9 @@ mod linux {
                     to: folder.path(WORKSPACE_IMAGE),
                     cache: None,
                 },
+                None if folder.root != s.paths.dir => {
+                    Step::Symlink { target: s.paths.workspace_image.clone(), link: folder.path(WORKSPACE_IMAGE) }
+                }
                 None => Step::MkDir { path: folder.root.clone() },
             };
             let tap = (!core.config.vsock_egress).then(|| s.net.tap());
@@ -1657,6 +1693,23 @@ mod linux {
             if let Err(e) = execute(&self.core.runner, &self.core.config.plan_sleep(&s.net, &folder.cgroup)).await {
                 log::warn!("session {}: its tap device or cgroup didn't come down: {e}", s.spec.id);
             }
+        }
+
+        /// Removes the folder of the session's last VM, which ended, when
+        /// that VM came from the warm pool: its link to the workspace would
+        /// keep the disk space after the session. The next VM works in the
+        /// session's folder or in another pool VM's.
+        async fn leave_pool_folder(&self, s: &Session) {
+            let last = s.folder();
+            let own = self.core.session_folder(&s.spec.id, &s.net);
+            if last.root == own.root {
+                return;
+            }
+            match held(&last).await {
+                Some(why) => log::warn!("session {}: {} stays: {why}", s.spec.id, last.root),
+                None => self.drop_folder(s).await,
+            }
+            s.set_folder(own);
         }
 
         /// Removes a VM folder of the VM's own, once the VM has ended.
@@ -1884,7 +1937,12 @@ mod linux {
                 s.stop_egress();
                 s.main.end();
                 let folder = s.folder();
-                let steps = self.core.config.plan_destroy(id, &s.net, &folder.cgroup, folder.own_dir.as_deref());
+                let (config, own_dir) = (&self.core.config, folder.own_dir.as_deref());
+                let steps = if sleeping(&s.paths) {
+                    config.plan_destroy_asleep(id, &folder.cgroup, own_dir)
+                } else {
+                    config.plan_destroy(id, &s.net, &folder.cgroup, own_dir)
+                };
                 execute(&self.core.runner, &steps).await?;
                 self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
                 Ok(())
@@ -2228,6 +2286,129 @@ mod linux {
             self.core.drain_pool().await;
         }
     }
+
+    #[cfg(test)]
+    mod socket_path_tests {
+        use super::*;
+        use crate::net::{SessionRange, DEFAULT_PROXY};
+        use crate::runner::fake::FakeRunner;
+
+        /// A stopped session with an ID of `id_len` characters and its
+        /// workspace, in a sessions folder whose path is `dir_len` bytes.
+        fn stopped(id_len: usize, dir_len: usize) -> (FirecrackerBackend<FakeRunner>, Arc<Session>) {
+            let mut sessions_dir = format!("/tmp/fc-{id_len}-{}-", std::process::id());
+            sessions_dir += &"d".repeat(dir_len - sessions_dir.len());
+            let _ = std::fs::remove_dir_all(&sessions_dir);
+            let firecracker = "/bin/false".into();
+            let config = FirecrackerConfig { firecracker, sessions_dir, ..FirecrackerConfig::default() };
+            let b = FirecrackerBackend::new(config, FakeRunner::default());
+            let mut spec: SessionSpec = crate::fixtures::spec();
+            spec.id = SessionId::new(&"w".repeat(id_len)).unwrap();
+            let id = spec.id.clone();
+            let s = Arc::new(b.new_session(spec, SessionNet::for_index(SessionRange::DEFAULT, 0, DEFAULT_PROXY)));
+            std::fs::create_dir_all(&s.paths.dir).unwrap();
+            std::fs::write(&s.paths.workspace_image, "work").unwrap();
+            b.sessions.lock().unwrap().insert(id, s.clone());
+            (b, s)
+        }
+
+        /// Binds the sockets of a session's VM, in the sessions folder that
+        /// the sandbox helper uses, 33 bytes long, and finds its workspace
+        /// beside them.
+        async fn binds_its_sockets(id_len: usize) {
+            let (b, s) = stopped(id_len, "/var/lib/6529-ai-sandbox/sessions".len());
+            let folder = b.core.session_folder(&s.spec.id, &s.net);
+            std::fs::create_dir_all(&folder.root).unwrap();
+            for socket in [folder.api_socket(), folder.vsock(), folder.egress_socket()] {
+                if let Err(e) = std::os::unix::net::UnixListener::bind(&socket) {
+                    panic!("{} bytes, {socket}: {e}", socket.len());
+                }
+            }
+            execute(&b.core.runner, &b.session_files(&s, &folder)).await.unwrap();
+            assert_eq!(std::fs::read(folder.path(WORKSPACE_IMAGE)).unwrap(), b"work");
+            b.destroy(&s.spec.id).await.unwrap();
+            assert!(!Path::new(&folder.root).exists() && !Path::new(&s.paths.dir).exists());
+            std::fs::remove_dir_all(&b.core.config.sessions_dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_session_with_the_longest_id_has_sockets_the_kernel_takes() {
+            binds_its_sockets(64).await;
+        }
+
+        #[tokio::test]
+        async fn a_session_with_a_short_id_has_sockets_the_kernel_takes() {
+            binds_its_sockets(20).await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_folder_too_long_for_any_socket_is_named_in_the_refusal() {
+            let (b, s) = stopped(20, 100);
+            let e = b.checkpoint(&s.spec.id, Path::new("/tmp")).await.unwrap_err().to_string();
+            std::fs::remove_dir_all(&b.core.config.sessions_dir).unwrap();
+            assert!(e.contains("sessions folder with a shorter path"), "{e}");
+        }
+    }
+
+    #[cfg(test)]
+    mod pool_folder_tests {
+        use super::*;
+        use crate::net::{SessionRange, DEFAULT_PROXY};
+        use crate::runner::fake::FakeRunner;
+
+        /// Suspends a stopped session as far as its workspace's files go: a
+        /// checkpoint, which starts a VM anew, then its end. No Firecracker
+        /// runs here, so that VM doesn't come up. `pooled` says whether the
+        /// session's last VM came from the warm pool. Returns how many
+        /// links the workspace has left, and whether another pool VM's
+        /// folder stays.
+        async fn links_left_by_a_suspend(tag: &str, pooled: bool) -> (u64, bool) {
+            use std::os::unix::fs::MetadataExt;
+            let dir = std::env::temp_dir().join(format!("ai-host-fc-pool-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = FirecrackerConfig {
+                firecracker: "/bin/false".into(),
+                sessions_dir: dir.to_string_lossy().into_owned(),
+                ..FirecrackerConfig::default()
+            };
+            let b = FirecrackerBackend::new(config, FakeRunner::default());
+            let net = SessionNet::for_index(SessionRange::DEFAULT, 0, DEFAULT_PROXY);
+            let s = b.new_session(crate::fixtures::spec(), net);
+            let id = s.spec.id.clone();
+            std::fs::create_dir_all(&s.paths.dir).unwrap();
+            std::fs::write(&s.paths.workspace_image, "work").unwrap();
+            // Held open to count its links after the session's folder goes.
+            let workspace = std::fs::File::open(&s.paths.workspace_image).unwrap();
+            let pool = |name: &str| {
+                let folder = b.core.spare_folder(name, 0, format!("{}/{name}", b.core.config.pool_dir()));
+                std::fs::create_dir_all(&folder.root).unwrap();
+                folder
+            };
+            let waits = pool("another-vm");
+            if pooled {
+                let folder = pool("the-sessions-vm");
+                std::fs::hard_link(&s.paths.workspace_image, folder.path(WORKSPACE_IMAGE)).unwrap();
+                s.set_folder(folder);
+            }
+            b.sessions.lock().unwrap().insert(id.clone(), Arc::new(s));
+
+            b.checkpoint(&id, &dir.join("checkpoints")).await.unwrap_err();
+            b.destroy(&id).await.unwrap();
+            let left = (workspace.metadata().unwrap().nlink(), Path::new(&waits.root).is_dir());
+            let _ = std::fs::remove_dir_all(&dir);
+            left
+        }
+
+        #[tokio::test]
+        async fn a_suspended_session_from_the_warm_pool_leaves_no_link_to_its_workspace() {
+            assert_eq!(links_left_by_a_suspend("pooled", true).await, (0, true));
+        }
+
+        #[tokio::test]
+        async fn a_suspended_session_that_booted_leaves_no_link_to_its_workspace() {
+            assert_eq!(links_left_by_a_suspend("booted", false).await, (0, true));
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2453,6 +2634,45 @@ mod tests {
         assert!(why.contains("answers on"), "{why}");
         drop(live);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tap device is named by its slot alone, which a session asleep in
+    /// another range shares with one that runs.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_a_session_that_isnt_asleep_takes_its_slots_tap_down() {
+        use crate::backend::{Backend, SleepInfo, SleepRecord};
+        let (mut config, spec, net) = fixture();
+        let dir = std::env::temp_dir().join(format!("ai-host-fc-asleep-{}", std::process::id()));
+        config.sessions_dir = dir.to_string_lossy().into_owned();
+        for woken_ms in [Some(2), None] {
+            let paths = config.paths(&spec.id);
+            std::fs::create_dir_all(&paths.dir).unwrap();
+            let record = SleepRecord {
+                format: 1,
+                backend: "firecracker".into(),
+                spec: spec.clone(),
+                net: net.clone(),
+                info: SleepInfo {
+                    generation: 1,
+                    slept_ms: 1,
+                    disk_bytes: 0,
+                    memory_bytes: 0,
+                    memory_kept_bytes: 0,
+                    took_ms: 0,
+                },
+                woken_ms,
+                layout: 1,
+            };
+            crate::sleep::write_record(&paths, &record).unwrap();
+            let b = FirecrackerBackend::new(config.clone(), crate::runner::fake::FakeRunner::default());
+            b.destroy(&spec.id).await.unwrap();
+            assert!(!std::path::Path::new(&paths.dir).exists(), "its files go either way");
+            let lines = b.runner().lines();
+            let took_down = lines.iter().any(|l| l.contains(&net.tap()));
+            assert_eq!(took_down, woken_ms.is_some(), "woken at {woken_ms:?}: {lines:#?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(target_os = "linux"))]
