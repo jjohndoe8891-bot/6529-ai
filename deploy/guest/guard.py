@@ -205,7 +205,14 @@ def lock_folders(stack, out, work):
     for path in (out, work):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         roots[path] = identity(path)
-        fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+        low = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # The build's commands inherit the locks. Keep them off the low
+            # numbers: mmdebstrap hands apt a descriptor for `cat >&N`, and
+            # dash takes only one digit there.
+            fd = fcntl.fcntl(low, fcntl.F_DUPFD_CLOEXEC, 100)
+        finally:
+            os.close(low)
         stack.callback(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         info = os.fstat(fd)
