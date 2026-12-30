@@ -536,13 +536,21 @@ end;
 function RecordedDataDir: String;
 var
   Json: AnsiString;
-  S: String;
+  Lines: TArrayOfString;
+  Copied, S: String;
   I: Integer;
 begin
   Result := '';
   if not LoadStringFromFile(ExpandConstant('{commonappdata}\6529-ai-updater\install.json'), Json) then
     Exit;
-  S := String(Json);
+  // The file is UTF-8 without a byte order mark, which is read in the
+  // system's code page. A copy with the mark is read as UTF-8.
+  Copied := ExpandConstant('{tmp}\install-record.json');
+  if not SaveStringToFile(Copied, #$EF#$BB#$BF + Json, False) then
+    Exit;
+  if not LoadStringsFromFile(Copied, Lines) or (GetArrayLength(Lines) = 0) then
+    Exit;
+  S := Lines[0];
   I := Pos('"data_dir":"', S);
   if I = 0 then
     Exit;
@@ -551,8 +559,22 @@ begin
   if I = 0 then
     Exit;
   S := Copy(S, 1, I - 1);
-  StringChangeEx(S, '\\', '\', True);
-  Result := S;
+  // PowerShell writes an apostrophe and a few other ASCII characters as
+  // \u and four hex digits.
+  I := 1;
+  while I <= Length(S) do
+    if (S[I] = '\') and (Copy(S, I + 1, 1) = 'u') then
+    begin
+      Result := Result + Chr(StrToInt('$' + Copy(S, I + 2, 4)));
+      I := I + 6;
+    end
+    else
+    begin
+      if S[I] = '\' then
+        I := I + 1;
+      Result := Result + Copy(S, I, 1);
+      I := I + 1;
+    end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
