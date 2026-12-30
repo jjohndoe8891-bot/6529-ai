@@ -235,12 +235,18 @@ impl EngineStatus {
     }
 }
 
-/// The context a launch names with llama.cpp's `-c` or vLLM's
-/// `--max-model-len`, if it names a number. The last one given counts,
-/// as both engines read their command lines.
+/// The context one request gets from a launch: what llama.cpp's `-c` or
+/// vLLM's `--max-model-len` names, if it names a number, and no more than
+/// `--kv-unified-per-slot`, which holds each request when llama.cpp's
+/// slots share a larger cache. The last one given counts, as both engines
+/// read their command lines.
 fn launch_context(args: &[String]) -> Option<u32> {
-    let at = args.iter().rposition(|a| a == "-c" || a == "--ctx-size" || a == "--max-model-len")?;
-    args.get(at + 1)?.parse().ok()
+    let last = |flags: &[&str]| -> Option<u32> {
+        let at = args.iter().rposition(|a| flags.contains(&a.as_str()))?;
+        args.get(at + 1)?.parse().ok()
+    };
+    let whole = last(&["-c", "--ctx-size", "--max-model-len"])?;
+    Some(last(&["--kv-unified-per-slot"]).filter(|&slot| slot > 0).map_or(whole, |slot| whole.min(slot)))
 }
 
 fn unix_now() -> u64 {
@@ -1116,6 +1122,32 @@ mod tests {
         assert_eq!(super::launch_context(&args(&["--ctx-size", "4096"])), Some(4096));
         assert_eq!(super::launch_context(&args(&["-m", "x.gguf"])), None);
         assert_eq!(super::launch_context(&args(&["-c"])), None);
+    }
+
+    /// The context `GET /v1/models` gives for a chat model started with
+    /// these slots, sized from the room, and this context.
+    fn context_with(slots: Option<u32>, context: u32) -> Option<u32> {
+        let sha = "a".repeat(64);
+        let catalog = ai_models::Catalog::parse(&format!(
+            "[[model]]\nid = \"m\"\nengine = \"llama-cpp\"\nmodality = \"chat\"\nlicense = \"MIT\"\n[[model.file]]\n\
+             name = \"m.gguf\"\nrole = \"model\"\nurl = \"https://x/m\"\nsha256 = \"{sha}\"\nbytes = 1\n"
+        ))
+        .unwrap();
+        let opts = ServeOptions { slots, context: Some(context), ..ServeOptions::default() };
+        let bins = EngineBins { llama_server: Some("/bin/llama-server".into()), ..EngineBins::default() };
+        let launch = launch_for(catalog.get("m").unwrap(), std::path::Path::new("/m"), &opts, &bins, 1).unwrap();
+        super::launch_context(&launch.args)
+    }
+
+    #[test]
+    fn the_context_without_sized_slots_is_what_one_request_gets() {
+        assert_eq!((context_with(None, 16384), context_with(Some(4), 16384)), (Some(16384), Some(16384)));
+    }
+
+    #[test]
+    fn the_context_with_sized_slots_is_what_one_request_gets() {
+        let got = [8, 16, 32].map(|n| context_with(Some(n), 16384));
+        assert_eq!(got, [Some(16384); 3], "with 8, 16 and 32 slots");
     }
 
     use super::*;
