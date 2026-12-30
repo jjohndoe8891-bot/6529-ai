@@ -183,19 +183,6 @@ class GuestGuard(unittest.TestCase):
         self.assertEqual([c.args[0] for c in close.call_args_list], [8, 9, 109, 108])
         locks.flock.assert_called_with(109, 6)
 
-    @unittest.skipUnless(sys.platform == "linux", "the guest build runs on Linux")
-    def test_locks_leave_the_low_descriptors_to_the_build(self):
-        # mmdebstrap gives apt a descriptor for `cat >&N`, run by /bin/sh.
-        # dash refuses an N of two digits, so the locks may not use up the
-        # low ones.
-        def real(path):
-            info = path.lstat()
-            return [info.st_dev, info.st_ino]
-        with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(guard, "identity", side_effect=real), guard.ExitStack() as stack:
-            _, fds = guard.lock_folders(stack, Path(tmp) / "out", Path(tmp) / "work")
-            self.assertGreater(min(fds), 9)
-
     def test_unknown_output_stops_before_creating_work(self):
         out, work = Path("out"), Path("work")
         with patch.object(guard, "mounts", return_value={}), \
@@ -250,3 +237,18 @@ class GuestGuard(unittest.TestCase):
         self.assertIn('guard remove "$BUILDER"', script)
         self.assertNotIn("rm -rf", script)
         self.assertIn("deploy/guest/guard.py", (GUEST / "source.sh").read_text())
+
+
+@unittest.skipUnless(sys.platform == "linux", "the guest build runs on Linux")
+class Locks(unittest.TestCase):
+    def test_locks_leave_the_low_descriptors_to_the_build(self):
+        # mmdebstrap gives apt a descriptor for `cat >&N`, run by /bin/sh.
+        # dash refuses an N of two digits, so the locks may not use up the
+        # low ones.
+        def real(path):
+            info = path.lstat()
+            return [info.st_dev, info.st_ino]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(guard, "identity", side_effect=real), guard.ExitStack() as stack:
+            _, fds = guard.lock_folders(stack, Path(tmp) / "out", Path(tmp) / "work")
+            self.assertGreater(min(fds), 9)
