@@ -451,9 +451,14 @@ impl Inner {
         let gpu: Option<GpuOffer>;
         let notes: Vec<String>;
         let hosted = match &net.by {
-            NetBy::Helper(client, hello) => {
+            NetBy::Helper(client, _) => {
                 // The helper runs its own config's offers, with its own
-                // images and bounds.
+                // images and bounds. Asked at each start: it may have been
+                // restarted with a changed config since the network went up.
+                let hello = match client.hello().await {
+                    Ok(hello) => hello,
+                    Err(e) => return failed(&self.offers, offer, format!("the sandbox helper doesn't answer: {e}")),
+                };
                 let Some(bounds) = hello.offers.iter().find(|b| b.offer == offer) else {
                     return failed(
                         &self.offers,
@@ -1623,6 +1628,88 @@ pub(crate) mod tests {
         assert_eq!(ids, ["later"]);
         drop(first);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in sandbox helper on a Unix socket, running `offers`.
+    #[cfg(target_os = "linux")]
+    fn helper_on_socket(dir: &Path, socket: &Path, offers: &[Offer]) -> JoinHandle<()> {
+        use ai_host::helper::{Helper, HelperConfig, HelperOffer};
+        use std::os::unix::fs::MetadataExt;
+        let max = ai_host::Limits { cpu_millis: 2000, memory_bytes: 2 << 30, disk_bytes: 4 << 30, pids: 512 };
+        let offers = offers.iter().map(|&o| {
+            let offer = HelperOffer {
+                backend: Arc::new(Obliging),
+                max,
+                max_sessions: 4,
+                images: dir.join("images"),
+                gpu: None,
+                gpu_error: None,
+            };
+            (o, offer)
+        });
+        let cfg = HelperConfig {
+            offers: offers.collect(),
+            session_network: Some(SessionRange::DEFAULT),
+            proxy_listen: None,
+            runner: Arc::new(Succeeds),
+            work: dir.join("work"),
+        };
+        let _ = std::fs::remove_file(socket);
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let group = std::fs::metadata(dir).unwrap().gid();
+        tokio::spawn(ai_host::helper::serve(Arc::new(Helper::new(cfg, "test")), listener, group))
+    }
+
+    /// VMs run through a helper whose config runs no hosting offer, so
+    /// Hosting fails and says to restart the helper. The helper is then
+    /// restarted with both offers, and Hosting is turned on again, after
+    /// VMs was turned off (`vms_off_first`) or with VMs still on.
+    #[cfg(target_os = "linux")]
+    async fn hosting_after_a_helper_restart(tag: &str, vms_off_first: bool) {
+        let dir = temp_dir(tag);
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        let socket = dir.join("helper.sock");
+        let first = helper_on_socket(&dir, &socket, &[Offer::Vm]);
+        let host = HostConfig {
+            enabled: true,
+            backend: Some(Isolation::Gvisor),
+            helper: Some(socket.clone()),
+            ..Default::default()
+        };
+        let cfg = offer_config::Offers { vm: host.clone(), hosting: host, ..Default::default() };
+        let offers = Offers::new();
+        let rt = OfferRuntime::start(&cfg, inference(&dir, &[]), &dir, offers.clone());
+        let switch = switch(&offers).await;
+        assert!(running(&offers.state(Offer::Vm)), "{:?}", offers.state(Offer::Vm));
+        let failed = offers.state(Offer::Hosting);
+        assert!(failed.detail().unwrap().contains("restart it: sudo systemctl restart"), "{failed:?}");
+
+        first.abort();
+        let _ = first.await;
+        let second = helper_on_socket(&dir, &socket, &[Offer::Vm, Offer::Hosting]);
+        // The service's watch of the helper notices the restart.
+        tokio::time::sleep(HELPER_WATCH + Duration::from_secs(2)).await;
+        if vms_off_first {
+            switch.set(Offer::Vm, false).await.unwrap();
+        }
+        switch.set(Offer::Hosting, true).await.unwrap();
+        let hosting = offers.state(Offer::Hosting);
+        assert!(running(&hosting), "{hosting:?}");
+        rt.stop().await;
+        second.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_helpers_offers_are_used_while_another_host_offer_runs() {
+        hosting_after_a_helper_restart("helper-bounds", false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_helpers_offers_are_used_after_the_network_came_down() {
+        hosting_after_a_helper_restart("helper-bounds-down", true).await;
     }
 
     /// Inference with the models `serve` lists, from a catalog of one model
