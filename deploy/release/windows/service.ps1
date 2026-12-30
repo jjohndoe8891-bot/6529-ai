@@ -330,6 +330,9 @@ function Install-Updater {
     # The user may read what the updater shows; nothing else of its folder.
     & icacls.exe $shown /grant "*${UserSid}:(OI)(CI)RX" | Out-Null
     $json = @{ user = $User; sid = $UserSid; data_dir = $Data } | ConvertTo-Json -Compress
+    # In ASCII, since the uninstaller reads the file in the system's code
+    # page (6529-ai.iss, RecordedDataDir).
+    $json = [regex]::Replace($json, '[^\x20-\x7e]', { param($m) '\u{0:x4}' -f [int]$m.Value[0] })
     [IO.File]::WriteAllText($Record, $json)
     # The updater's own copy, so Setup can replace bin\ while it runs. A
     # copy that runs now is renamed aside, which Windows allows, and goes

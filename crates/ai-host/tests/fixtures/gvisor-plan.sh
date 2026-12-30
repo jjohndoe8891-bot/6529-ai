@@ -10,6 +10,9 @@ tar -xf /var/lib/6529-ai/host/checkpoints/abc.tar -C /var/lib/6529-ai/host/sessi
 mkfs.ext4 -q -F -m 0 -L workspace -E root_owner=1000:1000 -d /var/lib/6529-ai/host/sessions/work-1/staging /var/lib/6529-ai/host/sessions/work-1/workspace.ext4
 rm -rf /var/lib/6529-ai/host/sessions/work-1/staging
 mount -o loop,nosuid,nodev /var/lib/6529-ai/host/sessions/work-1/workspace.ext4 /var/lib/6529-ai/host/sessions/work-1/workspace
+nft delete element inet ai6529 sessions '{ "v6529h3" . 10.65.0.14 }' || true
+ip netns del ai6529-3 || true
+ip link del v6529h3 || true
 ip netns add ai6529-3
 ip link add v6529h3 type veth peer name v6529g3
 ip link set v6529g3 netns ai6529-3

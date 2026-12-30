@@ -1489,12 +1489,14 @@ deploy/release/macos/vm/build.sh target/vm
 target/vm/6529-ai-vm self-test
 ```
 
-It prints one line per case and ends with `all 29 passed`. The cases
+It prints one line per case and ends with `all 31 passed`. The cases
 refuse a network device, a shared folder, too many cores or too much
 memory, paths that climb out, a socket path over 103 bytes and folders
 others can write to. For a VM that sleeps, they refuse a state file or a
 restore file outside the session's folder, a missing machine identifier
-file, and a restore from a file that isn't there.
+file, and a restore from a file that isn't there. The last two check that
+the relay passes the host's hang-up on to a guest that reads its input, and
+to one that doesn't.
 
 The Mac backend's test, after `deploy/guest/build.sh OUT` on aarch64
 Linux, with OUT's `Image` and `rootfs.ext4` copied to the Mac:

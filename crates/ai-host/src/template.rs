@@ -111,6 +111,13 @@ impl TemplateKey {
                 || self.image_modified_ms != other.image_modified_ms
                 || self.layout != other.layout)
     }
+
+    /// Whether `other` boots the same image file as it is now.
+    fn same_image(&self, other: &TemplateKey) -> bool {
+        self.image_path == other.image_path
+            && self.image_bytes == other.image_bytes
+            && self.image_modified_ms == other.image_modified_ms
+    }
 }
 
 /// A template's boot arguments: those of a session, without its address,
@@ -335,8 +342,9 @@ pub fn touch(files: &TemplateFiles) {
 }
 
 /// Deletes the templates `key` replaces, and folders that a build which
-/// never finished left.
-pub fn sweep(templates_dir: &str, key: &TemplateKey) {
+/// never finished left. A template of the same image that `in_use` names
+/// stays: it belongs to another offer, whose Firecracker or kernel differs.
+pub fn sweep(templates_dir: &str, key: &TemplateKey, in_use: &dyn Fn(&str) -> bool) {
     let Ok(entries) = std::fs::read_dir(templates_dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -349,7 +357,9 @@ pub fn sweep(templates_dir: &str, key: &TemplateKey) {
             std::fs::read(path.join(KEY_FILE))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<TemplateKey>(&b).ok())
-                .is_some_and(|old| key.replaces(&old))
+                .is_some_and(|old| {
+                    key.replaces(&old) && !(key.same_image(&old) && in_use(&format!("{templates_dir}/{name}")))
+                })
         };
         if stale {
             match std::fs::remove_dir_all(&path) {
@@ -479,7 +489,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".0123456789abcdef.1.building")).unwrap();
         let ours = root.join(format!(".fedcba9876543210{}", building_suffix()));
         std::fs::create_dir_all(&ours).unwrap();
-        sweep(&dir, &k);
+        sweep(&dir, &k, &|_| false);
         assert!(!root.join(older.id()).exists());
         assert!(!root.join(".0123456789abcdef.1.building").exists());
         assert!(ours.exists(), "a build of this process's stays");

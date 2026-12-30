@@ -377,9 +377,9 @@ pub struct FetchStatus {
     /// After a fetch through the gateways, "adding its files to Kubo"
     /// while they are added, then why a file stayed out, if one did.
     pub detail: Option<String>,
-    /// After a fetch through Kubo, the files that came through it are
-    /// pinned; after one through the gateways, or of files on disk
-    /// already, every file was added to Kubo and pinned.
+    /// Every file is pinned: after a fetch through Kubo those that came
+    /// through it, and those from the gateways or on disk already once
+    /// they were added to Kubo.
     pub pinned: bool,
 }
 
@@ -880,9 +880,13 @@ impl Registry {
         let result = self.fetch_files(name, ipfs.clone(), progress).await;
         match &result {
             Ok(_) => {
-                let came = self.status(name).and_then(|s| s.via);
+                let came = self.status(name).unwrap_or_else(|| FetchStatus::starting(0));
                 let job = match ipfs {
-                    Some(ipfs) if came != Some(FetchVia::Kubo) => self.plan_adding(name, ipfs).await,
+                    Some(ipfs) if came.via != Some(FetchVia::Kubo) => self.plan_adding(name, ipfs).await,
+                    // Files on disk before the fetch didn't come through Kubo.
+                    Some(ipfs) if came.pinned && self.lacks_pins(name, &ipfs).await => {
+                        self.plan_adding(name, ipfs).await
+                    }
                     _ => None,
                 };
                 match &job {
@@ -898,6 +902,9 @@ impl Registry {
                     s.state = FetchState::Fetched;
                     s.file = None;
                     s.done_bytes = s.total_bytes;
+                    if matches!(job, Some(Adding::Job(_) | Adding::Never(_))) {
+                        s.pinned = false;
+                    }
                     let via = match s.via {
                         Some(FetchVia::Kubo) if s.pinned => ", through Kubo, and pinned",
                         Some(FetchVia::Kubo) => ", through Kubo",
@@ -1147,8 +1154,16 @@ impl Registry {
         docs
     }
 
-    /// What adding `name`'s files to Kubo takes, after a fetch that didn't
-    /// come through Kubo: the files not yet pinned for the model. `None`
+    /// Whether a file of `name` isn't pinned for the model.
+    async fn lacks_pins(&self, name: &str, ipfs: &IpfsOffer) -> bool {
+        let Ok((_, manifest)) = self.manifest(name, Some(ipfs)).await else { return false };
+        let requester = format!("model {name}");
+        let pins = ipfs.pinner.list();
+        manifest.files.iter().filter_map(|f| Cid::from_str(&f.cid).ok()).any(|cid| pins.get(&cid, &requester).is_none())
+    }
+
+    /// What adding `name`'s files to Kubo takes, after a fetch of which
+    /// some didn't come through Kubo: those not yet pinned for the model. `None`
     /// when the manifest can't be read, which the fetch just did.
     async fn plan_adding(&self, name: &str, ipfs: Arc<IpfsOffer>) -> Option<Adding> {
         let (entry, manifest) = self.manifest(name, Some(&ipfs)).await.ok()?;

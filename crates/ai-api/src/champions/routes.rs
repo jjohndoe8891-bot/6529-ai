@@ -27,6 +27,7 @@
 
 use std::sync::Arc;
 
+use ai_chain::api::TxState;
 use ai_chain::champion as cc;
 use ai_chain::tx::Body;
 use ai_chain::wallet::{amount_text, parse_amount};
@@ -171,6 +172,7 @@ pub(crate) async fn one(ctx: &Ctx, address: &str) -> Reply {
     v["wallet"] = super::wake::balance(&ctx.state, &c).await;
     // The identities the chain binds the champion's wallet and this
     // computer's wallet to, kept once found.
+    follow_identity(&ctx.state, &c).await;
     learn_identities(&ctx.state, &c).await;
     let f = c.snapshot();
     v["identity"] = json!(f.identity);
@@ -414,6 +416,7 @@ pub(crate) async fn act(req: Request<Incoming>, ctx: &Ctx, address: &str, what: 
             if !c.unlocked() {
                 return Err(locked());
             }
+            follow_identity(st, &c).await;
             learn_identities(st, &c).await;
             if c.snapshot().identity.is_some() {
                 return Err(refused("it has an identity already"));
@@ -421,7 +424,12 @@ pub(crate) async fn act(req: Request<Incoming>, ctx: &Ctx, address: &str, what: 
             let body = Body::IdentityCreate { legacy_id: None, handle: String::new(), profile_doc_cid: Vec::new() };
             let s = send_body(st, &c, &[0; 32], body, 0, None).await.map_err(refused)?;
             let id = hx(&cc::identity_of_create(&s.tx_id));
-            c.change(|f| f.identity = Some(id.clone())).map_err(refused)?;
+            c.change(|f| {
+                f.identity = Some(id.clone());
+                f.identity_tx = Some(hx(&s.tx_id));
+                f.identity_until = Some(s.expires_at);
+            })
+            .map_err(refused)?;
             c.note_entry(LogEntry {
                 t: now_ms(),
                 wake: 0,
@@ -540,6 +548,50 @@ async fn learn_identities(st: &crate::ApiState, c: &Champion) {
     }
 }
 
+/// Forgets the identity of an IDENTITY_CREATE that failed, or that no
+/// block can take any more, so that its founder can send another. The
+/// finalized block decides: while it binds the champion's wallet to no
+/// identity and still can, nothing changes.
+async fn follow_identity(st: &crate::ApiState, c: &Champion) {
+    let f = c.snapshot();
+    let (Some(d), Some(tx), Some(until)) = (st.chain(), f.identity_tx, f.identity_until) else { return };
+    let Ok(tx_id) = ai_keys::hex::decode_fixed::<32>(&tx) else { return };
+    let made = Some(hx(&cc::identity_of_create(&tx_id)));
+    let api = d.api();
+    let Ok((read, bound)) = api.state(&cc::address_binding_key(&c.address)).await else { return };
+    let gone = match bound {
+        Some(_) => None,
+        None => match api.tx(&tx_id).await {
+            Ok(TxState::Final { height, code, name, .. } | TxState::Failed { height, code, name, .. })
+                if code != 0 && height <= read.height =>
+            {
+                Some(format!("{name} ({code:#06x})"))
+            }
+            // Unknown to the node, waiting, or in a block another can replace.
+            Ok(TxState::Pending | TxState::InBlock { .. } | TxState::Failed { .. }) if read.time_ms >= until => {
+                Some("no block took it in time".into())
+            }
+            _ => return,
+        },
+    };
+    let forgotten = c.change(|f| {
+        if f.identity_tx.as_ref() != Some(&tx) {
+            return false;
+        }
+        f.identity_tx = None;
+        f.identity_until = None;
+        // The founder can have named another meanwhile, which stays.
+        let forget = gone.is_some() && f.identity == made;
+        if forget {
+            f.identity = None;
+        }
+        forget
+    });
+    if let (Ok(true), Some(why)) = (forgotten, gone) {
+        c.note(0, "problem", format!("Its IDENTITY_CREATE {tx} didn't go through: {why}. Make its identity again."));
+    }
+}
+
 /// The champion's level as the chain computes it, when the node gives the
 /// read and the champion has an identity: its REP, TDH, the value the
 /// freeze tests, its level and its freeze. Null otherwise.
@@ -576,7 +628,8 @@ async fn send_as_founder(st: &crate::ApiState, f: &super::ChampionFile, body: Bo
     if id != prepared.tx_id {
         return Err("the node took the transaction under another txId".into());
     }
-    Ok(super::Sent { op, tx_id: id, max_fee: prepared.tx.header.max_fee })
+    let h = &prepared.tx.header;
+    Ok(super::Sent { op, tx_id: id, max_fee: h.max_fee, expires_at: h.expires_at })
 }
 
 /// CHAMPION_CREATE: the founder marks the champion's identity, with the

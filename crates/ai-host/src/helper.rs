@@ -1177,7 +1177,9 @@ const USR_LINKS: [&str; 6] = ["bin", "sbin", "lib", "lib32", "lib64", "libx32"];
 /// It needs a merged `/usr`, where `/bin` and the other top-level program
 /// folders are links into `/usr`, as on Ubuntu 22.04 and Debian 12 and
 /// later. Returns its path, or None where the computer's layout doesn't
-/// fit or `images` already holds a folder of that name that isn't one.
+/// fit or `images` already holds a folder of that name that isn't one. A
+/// process makes it once in each `images`: the VM and hosting offers share
+/// it, and one's sessions run on it when the other starts.
 pub fn make_host_image(images: &Path) -> io::Result<Option<PathBuf>> {
     let merged = USR_LINKS.iter().all(|d| match std::fs::read_link(Path::new("/").join(d)) {
         Ok(target) => target == Path::new("usr").join(d) || target == Path::new("/usr").join(d),
@@ -1189,6 +1191,11 @@ pub fn make_host_image(images: &Path) -> io::Result<Option<PathBuf>> {
     }
     if root.exists() && !root.join(HOST_IMAGE_MARK).is_file() {
         return Ok(None);
+    }
+    static MADE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if std::fs::canonicalize(&root).is_ok_and(|r| made.contains(&r)) {
+        return Ok(Some(root));
     }
     let _ = std::fs::remove_dir_all(&root);
     for d in [
@@ -1228,6 +1235,7 @@ pub fn make_host_image(images: &Path) -> io::Result<Option<PathBuf>> {
         "This computer's programs, read-only: the sandbox helper mounts /usr and a few files of /etc here.\n",
     )?;
     readable_by_all(&root)?;
+    made.push(std::fs::canonicalize(&root)?);
     Ok(Some(root))
 }
 
@@ -2070,7 +2078,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(root.join("etc")).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(std::fs::metadata(root.join("etc/passwd")).unwrap().permissions().mode() & 0o777, 0o644);
-        // Made again over itself, but never over a folder of someone else's.
+        // Kept once made, and never made over a folder of someone else's.
         assert!(make_host_image(&dir).unwrap().is_some());
         std::fs::remove_file(root.join(HOST_IMAGE_MARK)).unwrap();
         assert!(make_host_image(&dir).unwrap().is_none());
