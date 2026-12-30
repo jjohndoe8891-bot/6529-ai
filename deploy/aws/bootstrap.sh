@@ -333,10 +333,13 @@ make_test_image() {
 
 # The kernel and root file system Firecracker sessions boot, built from the
 # inputs in pins/guest.tsv, where firecracker-test.toml looks for them.
+# The guard in deploy/guest/ wants every parent folder to be root's, and
+# install_service gives host/ to the service user: build in the cache.
 make_guest_image() {
-  local out="$DATA/host/guest"
+  local build="$DATA/cache/guest-build"
+  local out="$build/out"
   log "building the Firecracker guest's kernel and image"
-  WORK="$DATA/cache/guest" "$REPO/deploy/guest/build.sh" "$out" >"$DATA/guest-build.log" 2>&1     || die "the guest build failed; see $DATA/guest-build.log"
+  WORK="$build/work" "$REPO/deploy/guest/build.sh" "$out" >"$DATA/guest-build.log" 2>&1     || die "the guest build failed; see $DATA/guest-build.log"
   install -d "$DATA/host/kernels" "$DATA/host/images"
   install -m 644 "$out/vmlinux" "$DATA/host/kernels/vmlinux"
   install -m 644 "$out/rootfs.ext4" "$DATA/host/images/ai6529-guest.ext4"

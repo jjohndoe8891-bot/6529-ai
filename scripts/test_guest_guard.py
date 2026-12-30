@@ -6,6 +6,8 @@ from pathlib import Path, PurePosixPath
 import signal
 import stat
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -168,6 +170,7 @@ class GuestGuard(unittest.TestCase):
     def test_contention_stops_before_claim_and_releases_descriptors(self):
         locks = Mock(LOCK_EX=2, LOCK_NB=4)
         locks.flock.side_effect = [None, BlockingIOError]
+        locks.fcntl.side_effect = [108, 109]
         with patch.dict(guard.sys.modules, {"fcntl": locks}), \
                 patch.object(guard.os, "O_DIRECTORY", 1, create=True), \
                 patch.object(guard.os, "O_NOFOLLOW", 2, create=True), \
@@ -177,8 +180,21 @@ class GuestGuard(unittest.TestCase):
                 patch.object(Path, "mkdir"), self.assertRaises(BlockingIOError), \
                 guard.ExitStack() as stack:
             guard.lock_folders(stack, Path("out"), Path("work"))
-        self.assertEqual(close.call_count, 2)
-        locks.flock.assert_called_with(9, 6)
+        self.assertEqual([c.args[0] for c in close.call_args_list], [8, 9, 109, 108])
+        locks.flock.assert_called_with(109, 6)
+
+    @unittest.skipUnless(sys.platform == "linux", "the guest build runs on Linux")
+    def test_locks_leave_the_low_descriptors_to_the_build(self):
+        # mmdebstrap gives apt a descriptor for `cat >&N`, run by /bin/sh.
+        # dash refuses an N of two digits, so the locks may not use up the
+        # low ones.
+        def real(path):
+            info = path.lstat()
+            return [info.st_dev, info.st_ino]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(guard, "identity", side_effect=real), guard.ExitStack() as stack:
+            _, fds = guard.lock_folders(stack, Path(tmp) / "out", Path(tmp) / "work")
+            self.assertGreater(min(fds), 9)
 
     def test_unknown_output_stops_before_creating_work(self):
         out, work = Path("out"), Path("work")
