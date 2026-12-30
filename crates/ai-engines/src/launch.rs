@@ -1662,6 +1662,34 @@ mod tests {
         assert_eq!(w.bytes, 2 * L40S / 1000 * 800 - e.total_bytes());
     }
 
+    /// `--tensor-parallel-size` for vLLM on four GPUs with `gpus` set so.
+    fn parallel_size_on(gpus: &str) -> String {
+        let opts = ServeOptions { nvidia_gpus: vec![L40S; 4], gpus: Some(gpus.into()), ..ServeOptions::default() };
+        let l = launch_for(vllm_catalog().get("qwen3-8b").unwrap(), Path::new("/m"), &opts, &bins(), 1).unwrap();
+        let at = l.args.iter().position(|a| a == "--tensor-parallel-size").unwrap();
+        l.args[at + 1].clone()
+    }
+
+    #[test]
+    fn vllm_splits_a_model_over_the_gpus_named_by_index() {
+        assert_eq!(["2", "2,3", "0,1,2,3"].map(parallel_size_on), ["1", "2", "4"]);
+    }
+
+    #[test]
+    fn vllm_splits_a_model_over_the_gpus_named_by_uuid() {
+        const A: &str = "GPU-8932f937-d72c-4106-c12f-20bd9faed9f6";
+        const B: &str = "GPU-1f1a2b3c-0a0b-4c4d-8e8f-aabbccddeeff";
+        assert_eq!([A.to_string(), format!("{A},{B}")].map(|g| parallel_size_on(&g)), ["1", "2"]);
+    }
+
+    /// CUDA shows a program one MIG device, however many the list names.
+    #[test]
+    fn vllm_splits_no_model_over_mig_devices() {
+        const A: &str = "MIG-c6d4f1ef-42e4-5de3-91c7-45d71c87eb3f";
+        const B: &str = "MIG-cba663e8-9bed-5b25-b243-5985ef7c9beb";
+        assert_eq!(parallel_size_on(&format!("{A},{B}")), "1");
+    }
+
     #[test]
     fn vllm_splits_a_model_over_the_largest_power_of_two_of_gpus_its_heads_allow() {
         assert_eq!(tensor_parallel(0, None), 1);

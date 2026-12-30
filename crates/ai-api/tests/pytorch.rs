@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use ai_store::Store;
 use ai_types::{Offer, OfferState};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 const OWNER: &str = "owner-token-for-pytorch-tests";
 
@@ -47,9 +49,50 @@ struct LocalBackend {
     python: String,
     calls: Mutex<Vec<String>>,
     limits: Mutex<Vec<Limits>>,
+    /// A command that names this word waits for a permit before it runs.
+    /// As in gVisor, it goes on when the host stops waiting for it, until
+    /// its session ends.
+    hold: Mutex<Option<(&'static str, Arc<Semaphore>)>>,
+    held: Mutex<Vec<(SessionId, tokio::task::AbortHandle)>>,
+    /// How many commands were held so far.
+    waited: AtomicUsize,
+    /// The held commands alive now, and the most there were at once.
+    alive: Arc<AtomicUsize>,
+    most: AtomicUsize,
+}
+
+/// Counts a held command until it ends.
+struct Alive(Arc<AtomicUsize>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl LocalBackend {
+    /// Holds commands that name `word` until the semaphore has a permit.
+    fn hold(&self, word: &'static str) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *self.hold.lock().unwrap() = Some((word, gate.clone()));
+        gate
+    }
+
+    async fn wait_if_held(&self, id: &SessionId, argv: &[String]) {
+        let gate = self.hold.lock().unwrap().clone();
+        let Some((_, gate)) = gate.filter(|(word, _)| argv.iter().any(|a| a.contains(word))) else { return };
+        self.waited.fetch_add(1, Ordering::SeqCst);
+        let now = self.alive.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        let alive = Alive(self.alive.clone());
+        let command = tokio::spawn(async move {
+            let _alive = alive;
+            drop(gate.acquire().await);
+        });
+        self.held.lock().unwrap().push((id.clone(), command.abort_handle()));
+        let _ = command.await;
+    }
+
     fn workspace(&self, id: &SessionId) -> PathBuf {
         self.root.join(id.as_str())
     }
@@ -89,6 +132,7 @@ impl Backend for LocalBackend {
     ) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             self.call(format!("create {}", spec.id));
+            self.wait_if_held(&spec.id, &["create".into()]).await;
             self.limits.lock().unwrap().push(spec.limits);
             let ws = self.workspace(&spec.id);
             let _ = std::fs::remove_dir_all(&ws);
@@ -105,6 +149,7 @@ impl Backend for LocalBackend {
     fn exec<'a>(&'a self, id: &'a SessionId, req: &'a ExecRequest) -> BoxFuture<'a, Result<ExecOutput, HostError>> {
         Box::pin(async move {
             self.call(format!("exec {id} {}", req.argv.join(" ")));
+            self.wait_if_held(id, &req.argv).await;
             // The image's PyTorch, which this test has none of.
             if req.argv.iter().any(|a| a.contains("import torch")) {
                 return Ok(ExecOutput { code: Some(0), stdout: b"0.0-test\n".to_vec(), stderr: Vec::new() });
@@ -172,6 +217,7 @@ impl Backend for LocalBackend {
     fn destroy<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             self.call(format!("destroy {id}"));
+            self.held.lock().unwrap().iter().filter(|(of, _)| of == id).for_each(|(_, command)| command.abort());
             let _ = std::fs::remove_dir_all(self.workspace(id));
             Ok(())
         })
@@ -278,6 +324,11 @@ async fn setup(tag: &str) -> Option<Env> {
         python,
         calls: Mutex::default(),
         limits: Mutex::default(),
+        hold: Mutex::default(),
+        held: Mutex::default(),
+        alive: Arc::default(),
+        most: AtomicUsize::new(0),
+        waited: AtomicUsize::new(0),
     });
     let max = Limits { cpu_millis: 2000, memory_bytes: 1 << 30, disk_bytes: 1 << 30, pids: 512 };
     let mut backends = BTreeMap::new();
@@ -338,6 +389,25 @@ impl Env {
         let r = self.client.get(format!("{}{path}", self.api)).bearer_auth(OWNER).send().await.unwrap();
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
     }
+}
+
+/// An image request to `lists`, from a client the test can abort.
+fn ask(env: &Env) -> tokio::task::JoinHandle<u16> {
+    let r = env.client.post(format!("{}/v1/images/generations", env.api)).bearer_auth(OWNER);
+    let r = r.json(&json!({"model": "lists", "seed": 1}));
+    tokio::spawn(async move { r.send().await.unwrap().status().as_u16() })
+}
+
+/// Waits up to `secs` for `done`; returns whether it came.
+async fn within(secs: u64, done: impl Fn() -> bool) -> bool {
+    let ends = std::time::Instant::now() + Duration::from_secs(secs);
+    while !done() {
+        if std::time::Instant::now() > ends {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
 }
 
 /// The width and height of the PNG in `b64`.
@@ -525,4 +595,80 @@ async fn pt_session_ids_are_the_engines_alone() {
     let (_, s) = env.get("/ai/v1/vm/sessions/pt-lists").await;
     assert!(s["record"]["restored_from"].is_object(), "the session it ran in is its own: {s}");
     let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// Two requests, the second sent while the first one's run is under way.
+/// The first client leaves then, when `leaves` says so. Returns the most
+/// runs there were at once.
+async fn two_requests(tag: &str, leaves: bool) -> Option<usize> {
+    let env = setup(tag).await?;
+    let gate = env.backend.hold("runner.py");
+    let runs = || env.backend.calls("exec pt-lists timeout");
+    let first = ask(&env);
+    assert!(within(10, || runs() == 1).await, "the first run didn't start");
+    if leaves {
+        first.abort();
+    }
+    let second = ask(&env);
+    // The second run starts now if it is ever to run beside the first.
+    within(2, || runs() == 2).await;
+    gate.add_permits(1);
+    assert_eq!(second.await.unwrap(), 200);
+    if !leaves {
+        assert_eq!(first.await.unwrap(), 200);
+        assert_eq!(env.backend.calls("create pt-lists"), 1, "one session serves both");
+    }
+    let _ = std::fs::remove_dir_all(&env.dir);
+    Some(env.backend.most.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn a_run_whose_client_left_never_shares_the_session_with_the_next() {
+    let Some(most) = two_requests("left-mid-run", true).await else { return };
+    assert_eq!(most, 1, "two runs shared the session");
+}
+
+#[tokio::test]
+async fn a_run_whose_client_waits_never_shares_the_session_with_the_next() {
+    let Some(most) = two_requests("waits-mid-run", false).await else { return };
+    assert_eq!(most, 1, "two runs shared the session");
+}
+
+/// Removes the model `lists` while its first request makes the session, at
+/// `step`. The client leaves before that, when `leaves` says so.
+async fn removed_during_setup(tag: &str, step: &'static str, leaves: bool) {
+    let Some(env) = setup(tag).await else { return };
+    let gate = env.backend.hold(step);
+    let first = ask(&env);
+    assert!(within(10, || env.backend.waited.load(Ordering::SeqCst) == 1).await, "the setup didn't reach {step}");
+    if leaves {
+        first.abort();
+    }
+    let engines = env.engines.clone();
+    let removal = tokio::spawn(async move { engines.remove("lists").await });
+    // The removal may wait for the setup, or not.
+    within(1, || removal.is_finished()).await;
+    gate.add_permits(1);
+    assert!(removal.await.unwrap());
+    if !leaves {
+        assert_eq!(first.await.unwrap(), 200);
+    }
+    assert!(within(3, || !env.host.has("pt-lists")).await, "the removed model's session still runs");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[tokio::test]
+async fn removing_a_model_ends_its_session_when_the_client_left_as_it_started() {
+    removed_during_setup("left-at-start", "create", true).await;
+}
+
+#[tokio::test]
+async fn removing_a_model_ends_its_session_when_the_client_left_during_its_check() {
+    removed_during_setup("left-at-check", "import torch", true).await;
+}
+
+#[tokio::test]
+async fn removing_a_model_ends_its_session_when_the_client_waits_for_its_setup() {
+    removed_during_setup("waits-at-start", "create", false).await;
+    removed_during_setup("waits-at-check", "import torch", false).await;
 }

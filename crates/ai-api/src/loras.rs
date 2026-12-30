@@ -890,6 +890,55 @@ mod tests {
         assert!(check_family("SDXL").is_err());
     }
 
+    fn restart_with_list(case: &str) {
+        let data = temp(case);
+        let dir = data.join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let loras = Loras::load(Some(data.clone()));
+        let id = "b".repeat(64);
+        let tmp = dir.join(".upload.part");
+        std::fs::write(&tmp, b"bytes").unwrap();
+        loras.add(&tmp, &id, "One".into(), None, false, 5).unwrap();
+        let path = dir.join(LIST);
+        let original = std::fs::read(&path).unwrap();
+        match case {
+            "broken" => std::fs::write(&path, b"[").unwrap(),
+            "unreadable" => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            "valid" => (),
+            _ => unreachable!(),
+        }
+        let again = Loras::load(Some(data.clone()));
+        assert!(dir.join(file_name(&id)).is_file(), "lost the saved LoRA");
+        if case != "valid" {
+            std::fs::write(&tmp, b"more").unwrap();
+            assert!(again.add(&tmp, &"c".repeat(64), "Two".into(), None, false, 4).is_err());
+            if path.is_dir() {
+                std::fs::remove_dir(&path).unwrap();
+            }
+            std::fs::write(&path, original).unwrap();
+        }
+        assert_eq!(Loras::load(Some(data.clone())).views()[0].id, id);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn restart_keeps_files_with_valid_list() {
+        restart_with_list("valid");
+    }
+
+    #[test]
+    fn restart_keeps_files_with_broken_list() {
+        restart_with_list("broken");
+    }
+
+    #[test]
+    fn restart_keeps_files_with_unreadable_list() {
+        restart_with_list("unreadable");
+    }
+
     #[test]
     fn the_list_survives_a_restart_and_drops_strays() {
         let data = temp("list");

@@ -758,6 +758,60 @@ async fn a_kept_manifest_must_agree_with_the_entry_that_names_it_now() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn finish_download(stop: bool) {
+    let f = Fixture::new();
+    let k = Arc::new(Mutex::new(KuboState { blocks: f.blocks.clone(), ..KuboState::default() }));
+    let ipfs = ipfs_offer(kubo(k.clone()).await, 10_000_000);
+    let env = setup(if stop { "stop" } else { "finish" }, IndexRef::Cid(f.index_cid), vec![]).await;
+    env.offers.set_ipfs(Some(ipfs.clone()));
+    assert_eq!(env.get("/ai/v1/registry/chat").await.0, 200);
+    let gate = Arc::new(Semaphore::new(0));
+    k.lock().unwrap().gate = Some(("cat".into(), gate.clone()));
+    let registry = env.registry.clone();
+    let offer = ipfs.clone();
+    let task = tokio::spawn(async move { registry.fetch("chat", Some(offer), &|_| {}).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while k.lock().unwrap().held == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(env.get("/ai/v1/registry/chat").await.1["fetch"]["via"], "kubo");
+    assert_eq!(env.registry.collect_garbage(&ipfs).await, Ok(false));
+    if stop {
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        gate.add_permits(1);
+    } else {
+        gate.add_permits(1);
+        task.await.unwrap().unwrap();
+    }
+    let v = env.get("/ai/v1/registry/chat").await.1;
+    assert_ne!(v["fetch"]["state"], "fetching");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !k.lock().unwrap().seen.iter().any(|q| q.starts_with("repo/gc?")) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The collection dropped what no pin held; a peer still has it.
+    k.lock().unwrap().blocks.extend(f.blocks.clone());
+    let v = env.fetch("chat").await;
+    assert_eq!(v["fetch"]["state"], "fetched", "{v}");
+}
+
+#[tokio::test]
+async fn stopped_download_releases_collection_and_allows_retry() {
+    finish_download(true).await;
+}
+
+#[tokio::test]
+async fn completed_download_releases_collection_and_allows_retry() {
+    finish_download(false).await;
+}
+
 #[tokio::test]
 async fn through_kubo_a_fetch_resumes_and_pins_each_file() {
     let f = Fixture::new();
@@ -1961,6 +2015,80 @@ async fn garbage_collection_waits_for_a_fetch_under_way_and_runs_after_it() {
     // With nothing under way it runs at once.
     assert_eq!(env.registry.collect_garbage(&ipfs).await, Ok(true));
     assert_eq!(collections(), 2);
+}
+
+/// Fetches `chat` through Kubo, which holds the first call of `command`,
+/// and takes the model out of IPFS meanwhile when `take_out` says so.
+/// Returns the model as the API then shows it, its pins, and Kubo's state.
+async fn fetch_held_at(
+    tag: &str,
+    command: &'static str,
+    with_gateway: bool,
+    take_out: bool,
+) -> (Value, Vec<String>, Vec<String>) {
+    let f = Fixture::new();
+    let k = Arc::new(Mutex::new(KuboState { blocks: f.blocks.clone(), ..KuboState::default() }));
+    let ipfs = ipfs_offer(kubo(k.clone()).await, 10_000_000);
+    let gateways = if with_gateway { vec![gateway(gateway_with(&f)).await] } else { vec![] };
+    let env = setup(tag, IndexRef::Cid(f.index_cid.clone()), gateways).await;
+    env.offers.set_ipfs(Some(ipfs));
+    assert_eq!(env.get("/ai/v1/registry/chat").await.0, 200);
+    let gate = Arc::new(Semaphore::new(0));
+    k.lock().unwrap().gate = Some((command, gate.clone()));
+    let (code, v) = env.post("/ai/v1/registry/chat/fetch", json!({})).await;
+    assert_eq!(code, 202, "{v}");
+    for _ in 0..500 {
+        if k.lock().unwrap().held > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(k.lock().unwrap().held, 1);
+    if take_out {
+        let (code, v) = env.post("/ai/v1/ipfs/models/chat", json!({"shared": false})).await;
+        assert_eq!((code, ipfs_model(&v, "chat")["shared"].as_bool()), (200, Some(false)), "{v}");
+    }
+    k.lock().unwrap().gate = None;
+    gate.add_permits(1);
+    for _ in 0..500 {
+        let (_, v) = env.get("/ai/v1/registry/chat").await;
+        let collected = k.lock().unwrap().seen.iter().any(|q| q.starts_with("repo/gc?"));
+        if v["fetch"]["state"] != "fetching" && (collected || !take_out) {
+            let pins = env.pins().into_iter().filter(|(_, by)| by == "model chat").map(|(cid, _)| cid).collect();
+            let s = k.lock().unwrap();
+            let held = s.blocks.keys().filter(|c| **c == f.cid_of("chat.gguf") || **c == f.cid_of("LICENSE"));
+            return (v, pins, held.cloned().collect());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the fetch did not end, or Kubo collected no garbage: {:?}", k.lock().unwrap().seen);
+}
+
+#[tokio::test]
+async fn a_model_taken_out_of_ipfs_while_a_fetch_pins_it_stays_out() {
+    let (v, pins, held) = fetch_held_at("taken-out-at-pin", "pin/add", false, true).await;
+    assert!(pins.is_empty(), "the model is pinned again: {pins:?}");
+    assert!(held.is_empty(), "Kubo still holds {held:?}");
+    assert_eq!((v["fetch"]["state"].as_str(), v["fetch"]["pinned"].as_bool()), (Some("fetched"), Some(false)), "{v}");
+    assert_eq!(v["fetch"]["detail"], "you took it out of IPFS, so its files stay out of Kubo");
+}
+
+#[tokio::test]
+async fn a_model_taken_out_of_ipfs_while_kubo_reads_it_comes_from_the_gateway() {
+    let (v, pins, held) = fetch_held_at("taken-out-at-read", "cat", true, true).await;
+    assert!(pins.is_empty(), "the model is pinned again: {pins:?}");
+    assert!(held.is_empty(), "Kubo still holds {held:?}");
+    assert_eq!((v["fetch"]["state"].as_str(), v["fetch"]["via"].as_str()), (Some("fetched"), Some("gateway")), "{v}");
+}
+
+#[tokio::test]
+async fn a_model_left_in_ipfs_during_a_fetch_through_kubo_is_pinned() {
+    for (tag, command) in [("left-in-at-pin", "pin/add"), ("left-in-at-read", "cat")] {
+        let (v, pins, held) = fetch_held_at(tag, command, command == "cat", false).await;
+        // The two files and the manifest.
+        assert_eq!((pins.len(), held.len()), (3, 2), "{v}");
+        assert_eq!((v["fetch"]["via"].as_str(), v["fetch"]["pinned"].as_bool()), (Some("kubo"), Some(true)), "{v}");
+    }
 }
 
 #[tokio::test]

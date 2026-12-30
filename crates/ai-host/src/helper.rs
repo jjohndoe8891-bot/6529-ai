@@ -1978,6 +1978,58 @@ mod tests {
         assert!(!work.exists(), "the helper deletes what it received");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_starts_removes_what_a_cut_off_import_left() {
+        let s = setup("cut-off");
+        let (images, hex) = (s.dir.join("images"), "a".repeat(64));
+        let kept = [
+            format!("oci-{hex}/bin"),
+            format!(".oci-{hex}.oci.json"),
+            ".oci-notes.part-1-0".to_string(),
+            format!(".oci-{hex}.part-of-mine"),
+        ];
+        let left = [
+            format!(".oci-{hex}.part-1-0/bin"),
+            format!(".oci-{hex}.ext4.staging-1-0/bin"),
+            format!(".oci-{hex}.ext4.part-1-0"),
+            format!(".oci-{hex}.ext4.init-1-0"),
+            format!(".oci-{hex}.ext4.oci.json.part-1-1"),
+        ];
+        for name in kept.iter().chain(&left) {
+            let path = images.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let layers = s.dir.join("work/oci").join(&hex);
+        std::fs::create_dir_all(&layers).unwrap();
+        std::fs::write(layers.join("0"), "a layer").unwrap();
+        let again = HelperConfig {
+            offers: BTreeMap::from([(
+                Offer::Vm,
+                HelperOffer {
+                    backend: s.fake.clone(),
+                    max: Limits { cpu_millis: 1000, memory_bytes: MIB, disk_bytes: MIB, pids: 8 },
+                    max_sessions: 1,
+                    images: images.clone(),
+                    gpu: None,
+                    gpu_error: None,
+                },
+            )]),
+            session_network: None,
+            proxy_listen: None,
+            runner: s.runner.clone(),
+            work: s.dir.join("work"),
+        };
+        let _started = Helper::new(again, "test");
+        for name in &kept {
+            assert!(images.join(name).exists(), "{name} is gone");
+        }
+        assert!(images.join("rootfs/bin/sh").is_file() && images.join("disk.ext4").is_file());
+        let still = left.iter().filter(|n| images.join(n).exists()).count();
+        assert_eq!((still, layers.exists()), (0, false), "leftovers in the images folder, and the layers' copy");
+    }
+
     #[tokio::test]
     async fn bad_requests_are_refused_plainly() {
         let s = setup("bad");
@@ -2074,5 +2126,118 @@ mod tests {
         assert!(make_host_image(&dir).unwrap().is_some());
         std::fs::remove_file(root.join(HOST_IMAGE_MARK)).unwrap();
         assert!(make_host_image(&dir).unwrap().is_none());
+    }
+
+    /// A helper with one place in each offer, both gVisor and with their
+    /// sessions in one folder as by default, and a session of `kind`
+    /// asleep there since a run before. A work session runs already.
+    #[cfg(target_os = "linux")]
+    async fn full_vm_offer_with_a_sleeper(tag: &str, kind: crate::SessionKind) -> (Setup, SessionId) {
+        let mut s = setup(tag);
+        let sessions_dir = s.dir.join("sessions").to_string_lossy().into_owned();
+        let config = crate::GvisorConfig { sessions_dir, ..Default::default() };
+        let offer = || HelperOffer {
+            backend: Arc::new(crate::GvisorBackend::new(config.clone(), FakeRunner::default())),
+            max: Limits { cpu_millis: 2000, memory_bytes: 2048 * MIB, disk_bytes: 4096 * MIB, pids: 512 },
+            max_sessions: 1,
+            images: s.dir.join("images"),
+            gpu: None,
+            gpu_error: None,
+        };
+        let cfg = HelperConfig {
+            offers: BTreeMap::from([(Offer::Vm, offer()), (Offer::Hosting, offer())]),
+            session_network: Some(SessionRange::DEFAULT),
+            proxy_listen: None,
+            runner: s.runner.clone(),
+            work: s.dir.join("work"),
+        };
+        let mut sleeper = spec("sleeper", "rootfs");
+        sleeper.kind = kind;
+        let paths = config.paths(&sleeper.id);
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let info =
+            SleepInfo { generation: 1, slept_ms: 1, disk_bytes: 0, memory_bytes: 0, memory_kept_bytes: 0, took_ms: 0 };
+        let id = sleeper.id.clone();
+        let record = SleepRecord {
+            format: 1,
+            backend: "gvisor".into(),
+            spec: sleeper,
+            net: net(1),
+            info,
+            woken_ms: None,
+            layout: 0,
+        };
+        crate::sleep::write_record(&paths, &record).unwrap();
+        s.helper = Arc::new(Helper::new(cfg, "test"));
+        s.client = HelperClient::new(Arc::new(InMemory(s.helper.clone())));
+        s.client.net_up(SessionRange::DEFAULT, DEFAULT_PROXY).await.unwrap();
+        s.client.backend(Offer::Vm, "gvisor").create(&spec("work-1", "rootfs"), &net(0), None).await.unwrap();
+        (s, id)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_hosting_session_asleep_before_a_restart_wakes_in_the_hosting_offer() {
+        let (s, id) = full_vm_offer_with_a_sleeper("wake-hosting", crate::SessionKind::Service).await;
+        let woke = s.client.backend(Offer::Hosting, "gvisor").wake(&id, 1).await;
+        assert!(woke.is_ok(), "{woke:?}");
+        let running = |offer| lock(&s.helper.state).running(offer);
+        assert_eq!((running(Offer::Vm), running(Offer::Hosting)), (1, 1));
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_hosting_session_the_helper_kept_track_of_wakes_beside_a_full_vm_offer() {
+        let (s, id) = full_vm_offer_with_a_sleeper("wake-kept", crate::SessionKind::Service).await;
+        // As in the helper that put it to sleep.
+        lock(&s.helper.state).sessions.insert(id.clone(), (Offer::Hosting, net(1)));
+        s.client.backend(Offer::Hosting, "gvisor").wake(&id, 1).await.unwrap();
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_work_session_asleep_before_a_restart_waits_for_room_in_the_vm_offer() {
+        let (s, id) = full_vm_offer_with_a_sleeper("wake-work", crate::SessionKind::Work).await;
+        let e = s.client.backend(Offer::Vm, "gvisor").wake(&id, 1).await.unwrap_err();
+        assert!(e.to_string().contains("the vm offer runs at most 1 sessions here"), "{e}");
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// Where a session of this computer's own programs has its mounts, with
+    /// the images folder reached at `images`.
+    #[cfg(unix)]
+    fn host_image_mounts(images: &Path) -> Option<Vec<String>> {
+        let host_image = make_host_image(images).unwrap()?.to_string_lossy().into_owned();
+        let config = crate::GvisorConfig { host_image: Some(host_image), ..Default::default() };
+        let mut s = spec("work-1", "");
+        // As a create sets it.
+        s.image.path = image_path(images, HOST_IMAGE, "folder").unwrap();
+        let bundle = crate::gvisor::oci_spec(&config, &s, &net(0), &config.paths(&s.id));
+        let mounts = bundle["mounts"].as_array().unwrap();
+        Some(mounts.iter().map(|m| m["destination"].as_str().unwrap().to_string()).collect())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_host_image_gets_its_mounts_through_a_linked_images_folder() {
+        let dir = temp("host-image-link");
+        std::fs::create_dir_all(dir.join("disk/images")).unwrap();
+        std::os::unix::fs::symlink(dir.join("disk"), dir.join("link")).unwrap();
+        let Some(mounts) = host_image_mounts(&dir.join("link/images")) else { return };
+        assert!(mounts.iter().any(|m| m == "/usr"), "{mounts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_host_image_gets_its_mounts_in_a_plain_images_folder() {
+        let dir = temp("host-image-plain");
+        std::fs::create_dir_all(dir.join("disk/images")).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let Some(mounts) = host_image_mounts(&dir.join("disk/images")) else { return };
+        assert!(mounts.iter().any(|m| m == "/usr"), "{mounts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1260,4 +1260,174 @@ mod unix_tests {
         assert!(e.to_string().contains("over the 103 macOS takes"), "{e}");
         let _ = std::fs::remove_dir_all(&s.root);
     }
+
+    /// A session asleep as generation 1, as a sleep leaves it: its
+    /// workspace, its saved state and its record.
+    fn put_to_sleep(b: &VzBackend, spec: &SessionSpec, net: &SessionNet) -> VzPaths {
+        let p = b.config().paths(&spec.id, net);
+        std::fs::create_dir_all(&p.dir).unwrap();
+        std::fs::write(&p.workspace_image, "work").unwrap();
+        std::fs::write(p.state_file(1), "memory").unwrap();
+        let record = crate::backend::SleepRecord {
+            format: 1,
+            backend: "vz".into(),
+            spec: spec.clone(),
+            net: net.clone(),
+            info: crate::backend::SleepInfo {
+                generation: 1,
+                slept_ms: 1,
+                disk_bytes: 0,
+                memory_bytes: 0,
+                memory_kept_bytes: 0,
+                took_ms: 0,
+            },
+            woken_ms: None,
+            layout: 0,
+        };
+        crate::sleep::write_record(&p.session_paths(), &record).unwrap();
+        p
+    }
+
+    /// The setup's backend with a shell script as its runner.
+    fn with_script(s: &Setup, name: &str, body: &str, boot_timeout_ms: u64) -> VzBackend {
+        use std::os::unix::fs::PermissionsExt;
+        let path = s.root.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = path.to_string_lossy().into_owned();
+        VzBackend::new(VzConfig { runner, boot_timeout_ms, ..s.backend.config().clone() }, Arc::new(NoEgress))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_whose_runner_cant_start_leaves_the_session_asleep() {
+        use crate::session::{Session, SessionState};
+        let s = setup("wnorun", "Image");
+        let a = spec("vz-w", &s.image);
+        let config = VzConfig { runner: "/nowhere/6529-ai-vm".into(), ..s.backend.config().clone() };
+        let b = Arc::new(VzBackend::new(config, Arc::new(NoEgress)));
+        let p = put_to_sleep(&b, &a, &net(0));
+        let mut record = Session::new(a.clone(), net(0), b.clone(), s.root.clone()).unwrap().record().clone();
+        record.sleeps = 1;
+        record.asleep_since_ms = Some(1);
+        let mut session = Session::asleep(a.clone(), net(0), b.clone(), s.root.clone(), record).unwrap();
+        let e = session.wake(1).await.unwrap_err();
+        assert!(e.to_string().contains("/nowhere/6529-ai-vm"), "{e}");
+        // The service destroys a session whose wake leaves it `Failed`,
+        // and its workspace with it.
+        assert_eq!(session.state(), SessionState::Asleep);
+        assert_eq!(b.status(&a.id).await.unwrap(), GuestStatus::Asleep);
+        assert!(Path::new(&p.state_file(1)).is_file());
+
+        // The same sleep wakes once the runner is there, and wakes once.
+        s.backend.wake(&a.id, 1).await.unwrap();
+        assert_eq!(s.backend.exec(&a.id, &sh("echo up")).await.unwrap().stdout, b"up\n");
+        assert!(crate::sleep::read_record(&p.session_paths()).unwrap().woken_ms.is_some());
+        s.backend.destroy(&a.id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&s.root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_that_fails_before_the_vm_resumes_leaves_the_session_asleep() {
+        let s = setup("wearly", "Image");
+        let a = spec("vz-w", &s.image);
+        let body = r#"echo '{"event":"preparing"}'
+echo '{"event":"error","error":"the state did not restore"}'
+exit 1"#;
+        let b = with_script(&s, "refuses", body, 10_000);
+        put_to_sleep(&b, &a, &net(0));
+        let e = b.wake(&a.id, 1).await.unwrap_err();
+        assert!(e.to_string().contains("the state did not restore"), "{e}");
+        assert_eq!(b.status(&a.id).await.unwrap(), GuestStatus::Asleep);
+        let _ = std::fs::remove_dir_all(&s.root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_that_fails_once_the_guest_may_have_run_spends_its_generation() {
+        let s = setup("wlate", "Image");
+        let resumed = r#"echo '{"event":"preparing"}'
+echo '{"event":"resuming"}'
+echo '{"event":"error","error":"no socket"}'"#;
+        // The line that the VM resumes comes after the error, in one write,
+        // so it is found only by reading on once the runner has ended.
+        let late = r#"printf '%s\n%s\n%s\n' '{"event":"preparing"}' '{"event":"error","error":"no socket"}' '{"event":"resuming"}'"#;
+        let silent = r#"echo '{"event":"error","error":"no stage named"}'"#;
+        for (i, body) in [resumed, late, silent].into_iter().enumerate() {
+            let a = spec(&format!("vz-w{i}"), &s.image);
+            let b = with_script(&s, &format!("late{i}"), body, 10_000);
+            put_to_sleep(&b, &a, &net(i as u16));
+            b.wake(&a.id, 1).await.unwrap_err();
+            assert_eq!(b.status(&a.id).await.unwrap(), GuestStatus::Created, "runner {i}");
+            let e = b.wake(&a.id, 1).await.unwrap_err();
+            assert!(e.to_string().contains("a generation wakes once"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&s.root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_may_take_longer_than_a_boot() {
+        let s = setup("wslow", "Image");
+        for (i, wait) in ["0", "4"].into_iter().enumerate() {
+            let a = spec(&format!("vz-w{i}"), &s.image);
+            let body = format!("sleep {wait}\nexec '{}' \"$@\"", fake_runner().display());
+            let b = with_script(&s, &format!("slow{i}"), &body, 2_000);
+            put_to_sleep(&b, &a, &net(i as u16));
+            if let Err(e) = b.wake(&a.id, 1).await {
+                panic!("a restore of {wait} s: {e}");
+            }
+            assert_eq!(b.exec(&a.id, &sh("echo up")).await.unwrap().stdout, b"up\n");
+            b.destroy(&a.id).await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&s.root);
+    }
+
+    /// Creates and starts a session that may sleep.
+    async fn sleepable(s: &Setup, id: &str, index: u16) -> (SessionSpec, VzPaths) {
+        let mut a = spec(id, &s.image);
+        a.sleepable = true;
+        a.process.argv = vec!["sleep".into(), "30".into()];
+        s.backend.create(&a, &net(index), None).await.unwrap();
+        s.backend.start(&a.id).await.unwrap();
+        let p = s.backend.config().paths(&a.id, &net(index));
+        (a, p)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_sleeps_and_wakes_once() {
+        let s = setup("sleep", "Image");
+        let (a, p) = sleepable(&s, "vz-s", 0).await;
+        let info = s.backend.sleep(&a.id).await.unwrap();
+        assert_eq!(s.backend.status(&a.id).await.unwrap(), GuestStatus::Asleep);
+        let record = crate::sleep::read_record(&p.session_paths()).unwrap();
+        assert_eq!(record.info, info, "the record keeps the sizes");
+        assert!(Path::new(&p.state_file(1)).is_file());
+        s.backend.wake(&a.id, 1).await.unwrap();
+        assert_eq!(s.backend.exec(&a.id, &sh("echo up")).await.unwrap().stdout, b"up\n");
+        assert!(s.backend.wake(&a.id, 1).await.is_err());
+        s.backend.destroy(&a.id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&s.root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sleep_whose_record_fails_leaves_the_session_running_or_asleep() {
+        let s = setup("norec", "Image");
+        for (i, blocked) in ["sleep.json.held", "sleep.json.tmp"].into_iter().enumerate() {
+            let (a, p) = sleepable(&s, &format!("vz-s{i}"), i as u16).await;
+            // A folder in the place of a new file fails its write, as a
+            // full disk would.
+            std::fs::create_dir(format!("{}/{blocked}", p.dir)).unwrap();
+            let slept = s.backend.sleep(&a.id).await.map(|i| i.generation).map_err(|e| e.to_string());
+            let status = s.backend.status(&a.id).await.unwrap();
+            let expected = if slept.is_ok() { GuestStatus::Asleep } else { GuestStatus::Running };
+            assert_eq!(status, expected, "{blocked}: {slept:?}");
+            assert_eq!(Path::new(&p.state_file(1)).exists(), slept.is_ok(), "{blocked}: the state file");
+            if slept.is_ok() {
+                // A wake is recorded too, so it needs the room back.
+                std::fs::remove_dir(format!("{}/{blocked}", p.dir)).unwrap();
+                s.backend.wake(&a.id, 1).await.unwrap();
+            }
+            assert_eq!(s.backend.exec(&a.id, &sh("echo up")).await.unwrap().stdout, b"up\n");
+            s.backend.destroy(&a.id).await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&s.root);
+    }
 }
