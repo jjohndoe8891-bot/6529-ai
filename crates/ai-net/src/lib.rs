@@ -416,6 +416,13 @@ impl Net {
         lock(&self.inner.book).grant_listing(key)
     }
 
+    /// The account's latest authorization read from another computer's
+    /// document or a requester's proof, whether or not it lists this
+    /// computer's key.
+    pub fn account_grant(&self, account: &ai_keys::Address) -> Option<grant::GrantProof> {
+        lock(&self.inner.book).latest_grant(account)
+    }
+
     /// The current authorization for both serving and proving an identity.
     ///
     /// # Errors
