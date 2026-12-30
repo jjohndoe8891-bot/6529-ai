@@ -254,13 +254,23 @@ impl Pinner {
     /// what the pins hold, with the pins under way, is refused with
     /// [`PinError::BelowStored`]: nothing is unpinned to make room.
     pub fn set_limit(&self, limit: u64) -> Result<(), PinError> {
+        self.set_limit_once(limit, || Ok::<(), std::convert::Infallible>(())).map(|_| ())
+    }
+
+    /// As [`Pinner::set_limit`], once `keep` has kept the new limit for the
+    /// next start. A limit that isn't refused, but that `keep` fails to
+    /// keep, leaves the old one in force; `keep`'s error is returned.
+    pub fn set_limit_once<E>(
+        &self,
+        limit: u64,
+        keep: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<(), E>, PinError> {
         let s = self.lock();
         let held = s.list.stored_bytes() + s.reserved;
         if limit < held {
             return Err(PinError::BelowStored { limit, held });
         }
-        self.limit.store(limit, Ordering::Relaxed);
-        Ok(())
+        Ok(keep().map(|()| self.limit.store(limit, Ordering::Relaxed)))
     }
 
     /// Bytes still free under the limit, counting pins under way.

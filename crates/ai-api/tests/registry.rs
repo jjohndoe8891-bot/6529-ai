@@ -1843,6 +1843,35 @@ async fn a_model_that_does_not_fit_stays_out_whole_and_the_page_says_why() {
     assert!(note.contains("need 300024 bytes, more than the 100000 bytes left"), "{note}");
 }
 
+/// Sets a new limit of 20 MB over one of 10 MB, with `ipfs.json` able to
+/// be written or not; returns the status and the limit then in force.
+async fn set_a_limit(tag: &str, writable: bool) -> (u16, u64) {
+    let f = Fixture::new();
+    let env = setup(tag, IndexRef::Cid(f.index_cid.clone()), Vec::new()).await;
+    let ipfs = ipfs_offer("127.0.0.1:9".parse().unwrap(), 10_000_000);
+    env.offers.set_ipfs(Some(ipfs.clone()));
+    if !writable {
+        // A folder where the new file goes, so it can't be written.
+        std::fs::create_dir(env.dir.join(ai_api::ipfs::IPFS_FILE).with_extension("json.tmp")).unwrap();
+    }
+    let (code, v) = env.post("/ai/v1/ipfs/settings", json!({"storageGb": 0.02})).await;
+    if !writable {
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("nothing changed"), "{v}");
+    }
+    (code, ipfs.pinner.limit())
+}
+
+#[tokio::test]
+async fn a_limit_that_cant_be_saved_leaves_the_old_one_in_force() {
+    assert_eq!(set_a_limit("ipfs-unsaved", false).await, (500, 10_000_000));
+}
+
+#[tokio::test]
+async fn a_limit_that_is_saved_holds_at_once() {
+    assert_eq!(set_a_limit("ipfs-saved", true).await, (200, 20_000_000));
+}
+
 #[tokio::test]
 async fn the_page_sets_the_limit_and_announcing_and_takes_a_model_out_and_back() {
     let f = Fixture::new();

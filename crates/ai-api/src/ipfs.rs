@@ -406,25 +406,26 @@ async fn settings(req: Request<Incoming>, ctx: &Ctx) -> Reply {
     let mut choice = load_choice(data).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))?;
     let ipfs = ctx.state.offers.ipfs();
     if let Some(gb) = b.storage_gb {
-        let bytes = storage_bytes(gb);
-        match &ipfs {
-            Some(i) => {
-                i.pinner.set_limit(bytes).map_err(|e| error(StatusCode::CONFLICT, "below_stored", e.to_string()))?
-            }
-            None => {
-                let held = PinList::load(&data.join("db").join("pins.json")).map(|l| l.stored_bytes()).unwrap_or(0);
-                if bytes < held {
-                    let e = PinError::BelowStored { limit: bytes, held };
-                    return Err(error(StatusCode::CONFLICT, "below_stored", e.to_string()));
-                }
-            }
-        }
         choice.storage_gb = Some(gb);
     }
     if let Some(on) = b.announce {
         choice.announce = Some(on);
     }
-    save_choice(data, &choice).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "not_saved", e))?;
+    let save = || save_choice(data, &choice);
+    let below = |e: PinError| error(StatusCode::CONFLICT, "below_stored", e.to_string());
+    let saved = match (b.storage_gb.map(storage_bytes), &ipfs) {
+        // The running Kubo's pins take the limit only once it is saved.
+        (Some(bytes), Some(i)) => i.pinner.set_limit_once(bytes, save).map_err(below)?,
+        (Some(bytes), None) => {
+            let held = PinList::load(&data.join("db").join("pins.json")).map(|l| l.stored_bytes()).unwrap_or(0);
+            if bytes < held {
+                return Err(below(PinError::BelowStored { limit: bytes, held }));
+            }
+            save()
+        }
+        (None, _) => save(),
+    };
+    saved.map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "not_saved", e))?;
     log::info!(
         "the IPFS settings are a storage limit of {} GB, and {}, as the owner set them; kept in {IPFS_FILE}",
         choice.storage_gb.map_or_else(|| "the config's".into(), |g| g.to_string()),
