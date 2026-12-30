@@ -263,6 +263,7 @@ async fn ipfs_pins_list_and_proofs() {
 struct SetupPause {
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
+    finished: tokio::sync::Notify,
 }
 
 impl SetupPause {
@@ -276,6 +277,8 @@ impl SetupPause {
 struct FakeBackend {
     calls: Mutex<Vec<String>>,
     pause_setup: Option<Arc<SetupPause>>,
+    destroy_task: Option<(Arc<SetupPause>, PathBuf)>,
+    checkpoint_task: Option<Arc<SetupPause>>,
     /// Answers to `name`, "fake" when unset.
     called: Option<&'static str>,
     /// The trust each session was created with.
@@ -356,6 +359,14 @@ impl Backend for FakeBackend {
             let path = dir.join(format!("{sha256}.tar"));
             std::fs::create_dir_all(dir)?;
             std::fs::write(&path, [0u8; 10_240])?;
+            if let Some(task) = self.checkpoint_task.clone() {
+                tokio::spawn(async move {
+                    task.wait().await;
+                    task.finished.notify_one();
+                })
+                .await
+                .unwrap();
+            }
             Ok(Checkpoint { path, sha256, bytes: 10_240 })
         })
     }
@@ -371,6 +382,16 @@ impl Backend for FakeBackend {
     fn destroy<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             self.call(format!("destroy {id}"));
+            if let Some((task, workspace)) = self.destroy_task.clone() {
+                // The helper finishes removing the workspace even after EOF.
+                tokio::spawn(async move {
+                    task.wait().await;
+                    std::fs::remove_file(workspace).unwrap();
+                    task.finished.notify_one();
+                })
+                .await
+                .unwrap();
+            }
             Ok(())
         })
     }
@@ -395,6 +416,92 @@ async fn egress(dir: &Path) -> Arc<EgressOffer> {
 
 fn digest() -> String {
     format!("sha256:{}", "0".repeat(64))
+}
+
+#[tokio::test]
+async fn lifecycle_suspend_disconnect() {
+    tokio::time::timeout(Duration::from_secs(10), lifecycle_request("suspend", true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_checkpoint_disconnect() {
+    tokio::time::timeout(Duration::from_secs(10), lifecycle_request("checkpoint", true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_stop_disconnect() {
+    tokio::time::timeout(Duration::from_secs(10), lifecycle_request("stop", true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_connected() {
+    for action in ["suspend", "checkpoint", "stop"] {
+        tokio::time::timeout(Duration::from_secs(10), lifecycle_request(action, false)).await.unwrap();
+    }
+}
+
+async fn lifecycle_request(action: &str, disconnect: bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let pause = Arc::new(SetupPause::default());
+    let dir = temp_dir(&format!("{action}-{disconnect}"));
+    let images = dir.join("images");
+    std::fs::create_dir_all(images.join("rootfs")).unwrap();
+    let workspace = dir.join("workspace");
+    std::fs::write(&workspace, "work").unwrap();
+    let backend = Arc::new(FakeBackend {
+        destroy_task: (action != "checkpoint").then(|| (pause.clone(), workspace.clone())),
+        checkpoint_task: (action == "checkpoint").then(|| pause.clone()),
+        ..Default::default()
+    });
+    let vm = HostBackend { backend: backend.clone(), max: max_limits(), images, max_sessions: 1, helper: None };
+    let range = SessionRange::DEFAULT;
+    let host = HostOffer::new(BTreeMap::from([(Offer::Vm, vm)]), dir.join("checkpoints"), range, range.proxy());
+    let offers = Offers::new();
+    offers.set_state(Offer::Vm, OfferState::Running { detail: None });
+    offers.set_host(Some(Arc::new(host)));
+    let env = setup(offers).await;
+    let req = json!({
+        "id": "work-1", "image": {"digest": digest(), "path": "rootfs"},
+        "process": {"argv": ["sleep", "3600"]}, "sleep": {}
+    });
+    let (code, body) = env.post("/ai/v1/vm/sessions", req).await;
+    assert_eq!(code, 201, "{body}");
+    let path = "/ai/v1/vm/sessions/work-1";
+    let address = env.api.trim_start_matches("http://");
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let req = format!("POST {path}/{action} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {OWNER}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n");
+    socket.write_all(req.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::select! {
+        _ = pause.entered.notified() => (),
+        _ = socket.read_to_end(&mut reply) => panic!("{}", String::from_utf8_lossy(&reply)),
+    }
+    if disconnect {
+        socket.shutdown().await.unwrap();
+        // Wait for the server to observe EOF before letting the helper finish.
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.is_empty());
+    }
+    pause.resume.notify_one();
+    pause.finished.notified().await;
+    if !disconnect {
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+    }
+    let (_, list) = env.get("/ai/v1/vm/sessions").await;
+    let (code, saved) = env.get("/ai/v1/vm/suspended").await;
+    assert_eq!(code, 200);
+    let state = list["data"][0]["state"].as_str();
+    let records = saved["data"].as_array().unwrap().len();
+    let tar = dir.join("checkpoints").join(format!("{}.tar", "ab".repeat(32))).is_file();
+    assert_eq!(workspace.exists(), action == "checkpoint");
+    std::fs::remove_dir_all(dir).unwrap();
+    let expected = match action {
+        "suspend" => (None, 1, true),
+        "checkpoint" => (Some("running"), 0, true),
+        _ => (None, 0, false),
+    };
+    assert_eq!((state, records, tar), expected);
 }
 
 #[tokio::test]
