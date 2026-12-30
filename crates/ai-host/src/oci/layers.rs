@@ -489,10 +489,17 @@ fn write_entries<R: Read>(
                     target.display()
                 )));
             }
+            // Not through unpack_in, which follows a target that is itself
+            // a symlink, on this computer, and fails when that leads out of
+            // the root or nowhere. The target's folders are real ones in
+            // the root, and hard_link follows no link in the last place.
+            fs::hard_link(root.join(&target), &at).map_err(|e| {
+                io::Error::new(e.kind(), format!("the hard link {:?} to {:?}: {e}", rel.display(), target.display()))
+            })?;
+            continue;
         }
         // unpack_in checks the path again: it refuses `..` and, through the
-        // canonical path of the entry's folder and of a hard link's target,
-        // anything outside the root.
+        // canonical path of the entry's folder, anything outside the root.
         if !entry.unpack_in(root)? {
             return Err(refuse(format!("the layer entry {:?} leaves the image's root", rel.display())));
         }

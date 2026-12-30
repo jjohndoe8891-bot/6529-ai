@@ -432,6 +432,32 @@ mod unpack {
         fails(&d, &[layer(&d, 1, &[E::Hard("h", "./")])], "names the image's root");
     }
 
+    /// `b` made as a hard link to the symlink `a`, which points at `to`.
+    fn hard_link_to_a_symlink(name: &str, to: &str) {
+        let d = dirs(name);
+        let one = layer(&d, 1, &[E::File("f", "x"), E::Link("a", to), E::Hard("b", "a")]);
+        layers::unpack(&[one], &d.root, false, &limits()).unwrap();
+        let (a, b) = (d.root.join("a"), d.root.join("b"));
+        assert_eq!(fs::read_link(&b).unwrap(), PathBuf::from(to));
+        assert_eq!(fs::symlink_metadata(&a).unwrap().ino(), fs::symlink_metadata(&b).unwrap().ino(), "one link");
+        untouched(&d);
+    }
+
+    #[test]
+    fn a_hard_link_to_a_symlink_to_a_file_beside_it_unpacks() {
+        hard_link_to_a_symlink("hard-to-relative", "f");
+    }
+
+    #[test]
+    fn a_hard_link_to_an_absolute_symlink_unpacks() {
+        hard_link_to_a_symlink("hard-to-absolute", "/etc/passwd");
+    }
+
+    #[test]
+    fn a_hard_link_to_a_dangling_symlink_unpacks() {
+        hard_link_to_a_symlink("hard-to-dangling", "not-there");
+    }
+
     #[test]
     fn devices_pipes_and_strange_whiteouts_fail_the_image() {
         for (n, kind, why) in [
