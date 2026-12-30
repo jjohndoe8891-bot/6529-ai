@@ -2146,6 +2146,7 @@ impl HostOffer {
             ClientRegistration::with_source(client.clone(), live.session.net().guest_ip.into(), live.policy.clone())
                 .with_routes(live.routes.clone());
         e.egress.register(reg).map_err(|err| HostFail::Invalid(err.to_string()))?;
+        live.routes = e.egress.client_routes(&client).unwrap_or_default();
         live.egress = Some(client);
         Ok(())
     }
@@ -2507,7 +2508,8 @@ impl HostOffer {
         };
         let routes = match (recorder, &client) {
             (Some(e), Some(c)) => e.egress.client_routes(c).unwrap_or_default(),
-            _ => Vec::new(),
+            // register_all needs the saved names when the proxy returns.
+            _ => s.routes.clone(),
         };
         let live = Live {
             session,
