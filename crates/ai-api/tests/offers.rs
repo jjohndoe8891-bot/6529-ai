@@ -276,6 +276,7 @@ impl SetupPause {
 struct FakeBackend {
     calls: Mutex<Vec<String>>,
     pause_setup: Option<Arc<SetupPause>>,
+    pause_sleep: Option<Arc<SetupPause>>,
     /// Answers to `name`, "fake" when unset.
     called: Option<&'static str>,
     /// The trust each session was created with.
@@ -324,6 +325,9 @@ impl Backend for FakeBackend {
     }
     fn sleep<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<SleepInfo, HostError>> {
         Box::pin(async {
+            if let Some(pause) = &self.pause_sleep {
+                pause.wait().await;
+            }
             Ok(SleepInfo {
                 generation: 1,
                 slept_ms: 0,
@@ -395,6 +399,99 @@ async fn egress(dir: &Path) -> Arc<EgressOffer> {
 
 fn digest() -> String {
     format!("sha256:{}", "0".repeat(64))
+}
+
+#[tokio::test]
+async fn transition_stop_during_sleep() {
+    transition("sleep", true).await;
+}
+#[tokio::test]
+async fn transition_stop_during_wake() {
+    transition("wake", true).await;
+}
+#[tokio::test]
+async fn transition_exec_during_sleep() {
+    transition("exec", true).await;
+}
+#[tokio::test]
+async fn transition_serial_control() {
+    for action in ["sleep", "wake", "exec"] {
+        transition(action, false).await;
+    }
+}
+
+async fn transition(action: &str, overlap: bool) {
+    let pause = Arc::new(SetupPause::default());
+    let dir = temp_dir(&format!("transition-{action}-{overlap}"));
+    let images = dir.join("images");
+    std::fs::create_dir_all(images.join("rootfs")).unwrap();
+    let waking = action == "wake";
+    let backend = Arc::new(FakeBackend {
+        pause_sleep: (!waking).then(|| pause.clone()),
+        pause_setup: waking.then(|| pause.clone()),
+        ..Default::default()
+    });
+    let vm = HostBackend { backend: backend.clone(), max: max_limits(), images, max_sessions: 1, helper: None };
+    let range = SessionRange::DEFAULT;
+    let host =
+        Arc::new(HostOffer::new(BTreeMap::from([(Offer::Vm, vm)]), dir.join("checkpoints"), range, range.proxy()));
+    let offers = Offers::new();
+    offers.set_state(Offer::Vm, OfferState::Running { detail: None });
+    offers.set_host(Some(host.clone()));
+    let env = setup(offers).await;
+    let req: ai_api::offers::CreateSession = serde_json::from_value(json!({
+        "id": "work-1", "image": {"digest": digest(), "path": "rootfs"},
+        "process": {"argv": ["sleep", "3600"]}, "sleep": {}
+    }))
+    .unwrap();
+    let id = req.id.clone().unwrap();
+    if waking {
+        pause.resume.notify_one();
+    }
+    host.create(req, None, None).await.unwrap();
+    if waking {
+        pause.entered.notified().await;
+        host.sleep(&id, None, None).await.unwrap();
+    }
+    let change = async {
+        if waking {
+            host.wake(&id, Some(1), None, None).await.unwrap();
+        } else {
+            host.sleep(&id, None, None).await.unwrap();
+        }
+    };
+    let call = async {
+        if action == "exec" {
+            let (code, body) = env.post("/ai/v1/vm/sessions/work-1/exec", json!({"argv":["echo"]})).await;
+            assert_eq!(code, 200, "{body}");
+        }
+        host.stop(&id, None).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::pin!(change, call);
+        tokio::select! {
+            _ = &mut change => panic!("backend didn't pause"),
+            _ = pause.entered.notified() => (),
+        }
+        if overlap {
+            let finished = tokio::time::timeout(Duration::from_millis(100), &mut call).await.is_ok();
+            pause.resume.notify_one();
+            change.await;
+            if !finished {
+                call.await;
+            }
+        } else {
+            pause.resume.notify_one();
+            change.await;
+            call.await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(backend.calls().contains(&"destroy work-1".to_string()));
+    let left = (host.list().await.len(), dir.join("asleep/work-1.json").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(left, (0, false));
 }
 
 #[tokio::test]

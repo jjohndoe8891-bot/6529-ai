@@ -422,12 +422,19 @@ pub(crate) async fn session(req: Request<Incoming>, ctx: &Ctx, rest: &str, calle
     };
     let id = SessionId::new(id).map_err(|e| bad_request(e.to_string()))?;
     host.check_key(&id, caller.session_key()).await.map_err(host_error)?;
-    // A call that needs the session awake wakes it, unless its policy says
-    // only a wake call does. A list or a get leaves it asleep.
-    let calls = matches!(action, Some("exec" | "checkpoint" | "suspend"));
-    if *req.method() == Method::POST && calls && host.wakes_on_call(&id) {
-        wake_for_call(ctx, &host, &id).await?;
-    }
+    // Parse the exec body before holding off sleep, then keep the session
+    // awake from the policy check through the call. A wake needs exclusive
+    // access, so drop the read guard and check again afterwards.
+    let awake = || async {
+        loop {
+            let guard = host.transition(&id).read_owned().await;
+            if !host.wakes_on_call(&id) {
+                return Ok::<_, Response<Body>>(guard);
+            }
+            drop(guard);
+            wake_for_call(ctx, &host, &id).await?;
+        }
+    };
     match (req.method().clone(), action) {
         (Method::POST, Some("internet")) => {
             let change: InternetChange = body(req, "internet access change").await?;
@@ -442,16 +449,19 @@ pub(crate) async fn session(req: Request<Incoming>, ctx: &Ctx, rest: &str, calle
         (Method::POST, Some("exec")) => {
             let b: ExecBody = body(req, "exec request").await?;
             let exec = b.into_request().map_err(bad_request)?;
+            let _awake = awake().await?;
             let out = host.exec(&id, exec).await.map_err(host_error)?;
             Ok(json(StatusCode::OK, &exec_json(&out)))
         }
         (Method::POST, Some("checkpoint")) => {
+            let _awake = awake().await?;
             let ipfs = ctx.state.offers.ipfs();
             let cp = host.checkpoint(&id, ipfs.as_deref()).await.map_err(host_error)?;
             log::info!("session {id}: checkpoint {} ({} bytes), {}", cp.sha256, cp.bytes, kept_where(&cp));
             Ok(json(StatusCode::OK, &cp))
         }
         (Method::POST, Some("suspend")) => {
+            let _awake = awake().await?;
             let (ipfs, egress) = (ctx.state.offers.ipfs(), ctx.state.offers.egress());
             let s = host.suspend(&id, ipfs.as_deref(), egress.as_deref()).await.map_err(host_error)?;
             log::info!("session {id} suspended: checkpoint {}, {}", s.checkpoint.sha256, kept_where(&s.checkpoint));

@@ -794,6 +794,8 @@ pub struct HostOffer {
     asleep: PathBuf,
     pool: Mutex<AddressPool>,
     sessions: Mutex<BTreeMap<SessionId, (Offer, Shared)>>,
+    // Unlike Live's lock, this follows an ID across sleep and wake.
+    transitions: Mutex<BTreeMap<SessionId, std::sync::Weak<tokio::sync::RwLock<()>>>>,
     /// IDs being set up, so two requests can't take one ID.
     reserved: Mutex<BTreeMap<SessionId, Offer>>,
     activity: Option<Arc<ai_engines::Activity>>,
@@ -885,6 +887,7 @@ impl HostOffer {
             checkpoints,
             pool: Mutex::new(pool),
             sessions: Mutex::new(BTreeMap::new()),
+            transitions: Mutex::default(),
             reserved: Mutex::new(BTreeMap::new()),
             activity: None,
             proxy,
@@ -1205,6 +1208,18 @@ impl HostOffer {
     /// The range sessions take their addresses from.
     pub fn range(&self) -> SessionRange {
         lock(&self.pool).range()
+    }
+
+    /// Take before looking up a live or sleeping record, never with Live locked.
+    pub(crate) fn transition(&self, id: &SessionId) -> Arc<tokio::sync::RwLock<()>> {
+        let mut locks = lock(&self.transitions);
+        if let Some(gate) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        locks.retain(|_, gate| gate.strong_count() != 0);
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        locks.insert(id.clone(), Arc::downgrade(&gate));
+        gate
     }
 
     fn live(&self, id: &SessionId) -> Result<Shared, HostFail> {
@@ -2059,6 +2074,7 @@ impl HostOffer {
         egress: Option<&EgressOffer>,
         key: Option<i64>,
     ) -> Result<SessionView, HostFail> {
+        let _transition = self.transition(id).read_owned().await;
         self.check_key(id, key).await?;
         if key.is_some() && change.routes.is_some() {
             return Err(HostFail::Invalid(
@@ -2198,6 +2214,7 @@ impl HostOffer {
     /// closes its records, whose head goes into the record returned.
     /// Checkpoints stay.
     pub async fn stop(&self, id: &SessionId, egress: Option<&EgressOffer>) -> Result<SessionRecord, HostFail> {
+        let _transition = self.transition(id).write_owned().await;
         let live = match self.live(id) {
             Ok(live) => live,
             Err(HostFail::Asleep(_)) => return self.end_asleep(id).await,
@@ -2236,6 +2253,10 @@ impl HostOffer {
     /// Whether the session sleeps and a call on it wakes it: unless its
     /// policy says otherwise, one does.
     pub fn wakes_on_call(&self, id: &SessionId) -> bool {
+        // A successful wake can leave its file behind if removal failed.
+        if lock(&self.sessions).contains_key(id) {
+            return false;
+        }
         asleep::load(&self.asleep, id).is_some_and(|s| s.sleep.as_ref().is_none_or(SleepPolicy::wakes_on_call))
     }
 
@@ -2276,6 +2297,7 @@ impl HostOffer {
         egress: Option<&EgressOffer>,
         reason: Option<String>,
     ) -> Result<SessionView, HostFail> {
+        let _transition = self.transition(id).write_owned().await;
         let live = self.live(id)?;
         let mut live = live.write().await;
         if live.remote.is_some() {
@@ -2342,6 +2364,7 @@ impl HostOffer {
         egress: Option<&EgressOffer>,
         net: Option<Arc<Net>>,
     ) -> Result<SessionView, HostFail> {
+        let _transition = self.transition(id).write_owned().await;
         let running = lock(&self.sessions).get(id).map(|(_, live)| live.clone());
         if let Some(live) = running {
             let sleeps = live.read().await.session.record().sleeps;
