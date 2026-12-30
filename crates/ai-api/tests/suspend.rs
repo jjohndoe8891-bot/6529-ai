@@ -92,6 +92,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 #[derive(Default)]
 struct KuboState {
+    pause_add: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     blocks: HashMap<String, Vec<u8>>,
     pins: BTreeSet<String>,
     /// Each command with its query, in order.
@@ -106,7 +107,21 @@ async fn fake_kubo(state: Arc<Mutex<KuboState>>) -> SocketAddr {
             let Ok((s, _)) = listener.accept().await else { return };
             let st = state.clone();
             tokio::spawn(async move {
-                let svc = service_fn(move |req| kubo_answer(req, st.clone()));
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let st = st.clone();
+                    async move {
+                        let add = req.uri().path().ends_with("/add") && !req.uri().path().ends_with("pin/add");
+                        let response = kubo_answer(req, st.clone()).await;
+                        if add {
+                            let pause = st.lock().unwrap().pause_add.take();
+                            if let Some(pair) = pause {
+                                pair.0.notify_one();
+                                pair.1.notified().await;
+                            }
+                        }
+                        response
+                    }
+                });
                 let _ = http1::Builder::new().serve_connection(TokioIo::new(s), svc).await;
             });
         }
@@ -142,6 +157,11 @@ async fn kubo_answer(req: Request<Incoming>, st: Arc<Mutex<KuboState>>) -> Resul
             let size = data.len().to_string();
             s.blocks.insert(cid.clone(), data);
             ok(json!({"Name": "file", "Hash": cid, "Size": size}))
+        }
+        "repo/gc" => {
+            let pins = s.pins.clone();
+            s.blocks.retain(|cid, _| pins.contains(cid));
+            Response::new(Full::new(Bytes::new()))
         }
         "cat" | "block/get" => match s.blocks.get(&arg) {
             Some(b) => Response::new(Full::new(Bytes::from(b.clone()))),
@@ -229,6 +249,9 @@ impl Backend for TarBackend {
     fn exec<'a>(&'a self, id: &'a SessionId, req: &'a ExecRequest) -> BoxFuture<'a, Result<ExecOutput, HostError>> {
         Box::pin(async move {
             self.call(format!("exec {id} {}", req.argv.join(" ")));
+            if req.argv == ["hold"] {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
             if let [cmd, name, text] = req.argv.as_slice() {
                 if cmd == "write" {
                     std::fs::write(self.workspace(id).join(name), text)?;
@@ -345,6 +368,56 @@ fn create(id: &str) -> Value {
     })
 }
 
+async fn pressure(busy: bool) {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    let dir = temp_dir(if busy { "busy" } else { "quiet" });
+    let h = host(&dir, None).await;
+    let start = |id: &str| {
+        let mut body = create(id);
+        body["sleep"] = json!({});
+        h.env.post("/ai/v1/vm/sessions", body)
+    };
+    assert_eq!(start("a").await.0, 201);
+    let exec = async {
+        if busy {
+            assert_eq!(h.env.post("/ai/v1/vm/sessions/a/exec", json!({"argv":["hold"]})).await.0, 200);
+        }
+    };
+    let check = async {
+        if busy {
+            timeout(Duration::from_secs(2), async {
+                while !h.backend.calls().iter().any(|c| c == "exec a hold") {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(start("b").await.0, 201);
+        let host = h.offers.host().unwrap();
+        let actions = host.sleep_actions(None, Some("low"), 1).await;
+        let [ai_api::offers::SleepAction::Sleep(id, _)] = actions.as_slice() else { panic!("{actions:?}") };
+        let waited = timeout(Duration::from_millis(500), host.sleep(id, None, None)).await;
+        assert!(waited.is_ok(), "watcher waited on {id}");
+        assert!(waited.unwrap().is_ok());
+        assert_eq!(id.as_str(), if busy { "b" } else { "a" });
+    };
+    tokio::join!(exec, check);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn pressure_skips_busy_session() {
+    pressure(true).await;
+}
+
+#[tokio::test]
+async fn pressure_takes_idle_session() {
+    pressure(false).await;
+}
+
 /// What a resume sends: the suspended session's spec, and its checkpoint.
 fn resume_body(s: &Value, with_cid: bool) -> Value {
     let spec = &s["spec"];
@@ -369,6 +442,45 @@ fn tars_in(dir: &Path) -> Vec<String> {
         .unwrap_or_default();
     names.sort();
     names
+}
+
+async fn checkpoint_gc(control: bool) {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let pair = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let kubo = Arc::new(Mutex::new(KuboState { pause_add: Some(pair.clone()), ..Default::default() }));
+    let ipfs = ipfs_offer(fake_kubo(kubo.clone()).await, 1_000_000);
+    let dir = temp_dir(if control { "gc-control" } else { "gc" });
+    let h = host(&dir, Some(ipfs.clone())).await;
+    assert_eq!(h.env.post("/ai/v1/vm/sessions", create("gc")).await.0, 201);
+    let guard = if control { Some(ipfs.client.hold_blocks().await) } else { None };
+    let cp = tokio::spawn(async move { h.env.post("/ai/v1/vm/sessions/gc/checkpoint", json!({})).await });
+    let budget = Duration::from_secs(5);
+    timeout(budget, pair.0.notified()).await.unwrap();
+    assert_eq!(kubo.lock().unwrap().blocks.len(), 1);
+    let mut gc = Box::pin(ipfs.client.repo_gc(budget));
+    let early = timeout(Duration::from_millis(200), &mut gc).await;
+    pair.1.notify_one();
+    let (status, body) = timeout(budget, cp).await.unwrap().unwrap();
+    drop(guard);
+    match early {
+        Ok(result) => result.unwrap(),
+        Err(_) => timeout(budget, gc).await.unwrap().unwrap(),
+    };
+    assert_eq!(kubo.lock().unwrap().blocks.len(), 1, "GC removed the checkpoint before pinning");
+    assert_eq!(status, 200);
+    assert_eq!(body["stored"], "ipfs");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_add_with_blocks_held() {
+    checkpoint_gc(true).await;
+}
+
+#[tokio::test]
+async fn checkpoint_add_during_gc() {
+    checkpoint_gc(false).await;
 }
 
 #[tokio::test]

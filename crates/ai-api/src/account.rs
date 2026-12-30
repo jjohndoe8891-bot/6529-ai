@@ -445,6 +445,78 @@ mod tests {
         .unwrap()
     }
 
+    struct NoEngine;
+    impl ai_net::Engine for NoEngine {
+        fn run(&self, _: &str, _: ai_net::Call) -> ai_net::Pieces {
+            ai_net::pieces_from(tokio::sync::mpsc::channel(1).1)
+        }
+    }
+
+    /// Provider setup on computer B, whose network has read computer A's
+    /// document (when `held` names its authorization's number): the result,
+    /// and whether B is authorized afterwards.
+    async fn set_up_second(held: Option<u64>) -> (Result<bool, String>, bool) {
+        let dir = std::env::temp_dir().join(format!("ai-api-second-{held:?}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let desk = AccountDesk::new(dir.clone());
+        let a = local_network().await;
+        let secret = [0x51; 32];
+        let account = ai_keys::eip712::address_of_secret(&secret).unwrap();
+        let a_key = Arc::new(ServingKey::from_secret([0x52; 32]));
+        if let Some(version) = held {
+            let grant = ai_net::grant::sign_for_tests(&secret, a.network(), version, &[a_key.public()]).unwrap();
+            a.set_provider(Some(ai_net::ProviderSetup {
+                key: a_key.clone(),
+                grant,
+                models: vec![ai_net::OfferedModel {
+                    name: "m".into(),
+                    model_id: [1; 32],
+                    class: "float".into(),
+                    modality: "chat".into(),
+                    max_context: 4096,
+                }],
+                upstreams: vec![],
+                engine: Arc::new(NoEngine),
+            }));
+            // Its first document is signed once it serves.
+            while a.status().serving.state != ai_net::status::ServingState::On {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        let at = format!("{}/p2p/{}", a.listening()[0], a.peer_id()).parse().unwrap();
+        let b = local_network().await;
+        b.set_providers(vec![(ai_net::ProviderEntry::at(at), ai_net::Source::Page)], vec![]).unwrap();
+        if held.is_some() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while b.serving_grant(&desk.dir(), &a_key.public()).unwrap().is_none() {
+                assert!(std::time::Instant::now() < deadline, "B never read A's document: {:#?}", b.status());
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        let t = b.network().id();
+        let sign = |d: &[u8; 32]| ai_keys::eip712::sign(&secret, d).map_err(|e| e.to_string());
+        let out = (desk.authorize_with(t, &account, Some(&b), sign), desk.authorized(t, &account, Some(&b)));
+        a.stop().await;
+        b.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+        out
+    }
+
+    #[tokio::test]
+    async fn setup_on_a_second_computer_doesnt_sign_against_the_first() {
+        assert_eq!(set_up_second(None).await, (Ok(true), true), "control: nothing known of another computer");
+        let (result, authorized) = set_up_second(Some(2)).await;
+        assert!(result.is_err() && !authorized, "signed {result:?} against number 2, and counts: {authorized}");
+    }
+
+    /// At equal numbers the two compete: the lower key wins, and either way
+    /// one computer stops.
+    #[tokio::test]
+    async fn setup_on_a_second_computer_doesnt_tie_with_the_first() {
+        let (result, authorized) = set_up_second(Some(1)).await;
+        assert!(result.is_err() && !authorized, "signed {result:?} beside number 1, and counts: {authorized}");
+    }
+
     // Like the old-file fixture in ai-keys, keep a signed record but remove
     // the network field. The old signature never grants access on this network.
     async fn upgrade_old_file(listed: bool) {

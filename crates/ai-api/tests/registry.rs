@@ -278,6 +278,7 @@ async fn gateway(state: Arc<Mutex<GatewayState>>) -> String {
 
 #[derive(Default)]
 struct KuboState {
+    fail_gc_once: bool,
     blocks: HashMap<String, Vec<u8>>,
     pins: BTreeSet<String>,
     seen: Vec<String>,
@@ -401,6 +402,10 @@ fn kubo_answer(state: &Mutex<KuboState>, path: &str, raw: &str, body: &[u8]) -> 
         "swarm/peers" => ok(json!({"Peers": [{"Addr": "/ip4/198.51.100.9/tcp/4001", "Peer": "12D3KooWOther"}]})),
         "bitswap/stat" => ok(json!({"BlocksSent": 5, "DataSent": 5000, "DataReceived": 300})),
         "stats/bw" => ok(json!({"TotalIn": 9000, "TotalOut": 12000, "RateIn": 0.0, "RateOut": 0.0})),
+        "repo/gc" if s.fail_gc_once => {
+            s.fail_gc_once = false;
+            fail("collection failed")
+        }
         "repo/gc" => {
             // Every block no pin names goes; each CID is one block here.
             let gone: Vec<String> = s.blocks.keys().filter(|c| !s.pins.contains(*c)).cloned().collect();
@@ -1844,6 +1849,76 @@ async fn a_model_that_does_not_fit_stays_out_whole_and_the_page_says_why() {
 }
 
 #[tokio::test]
+async fn switch_lifetime_announce_disconnect() {
+    tokio::time::timeout(Duration::from_secs(10), announce_request(true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn switch_lifetime_announce_connected() {
+    tokio::time::timeout(Duration::from_secs(10), announce_request(false)).await.unwrap();
+}
+
+async fn announce_request(disconnect: bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[derive(Default)]
+    struct Paused {
+        calls: Mutex<Vec<bool>>,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+        on: tokio::sync::Notify,
+    }
+    impl ai_api::offers::OfferSwitch for Paused {
+        fn set(&self, offer: ai_types::Offer, on: bool) -> ai_api::offers::SwitchFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(offer, ai_types::Offer::Ipfs);
+                self.calls.lock().unwrap().push(on);
+                if on {
+                    self.on.notify_one();
+                } else {
+                    self.entered.notify_one();
+                    self.resume.notified().await;
+                }
+                Ok(())
+            })
+        }
+    }
+    let f = Fixture::new();
+    let addr = kubo(Arc::new(Mutex::new(KuboState::default()))).await;
+    let env = setup(
+        &format!("announce-{disconnect}"),
+        IndexRef::Cid(f.index_cid.clone()),
+        vec![gateway(gateway_with(&f)).await],
+    )
+    .await;
+    env.offers.set_ipfs(Some(ipfs_offer(addr, 10_000_000)));
+    let switch = Arc::new(Paused::default());
+    env.offers.set_switch(Some(switch.clone()));
+    let address = env.api.trim_start_matches("http://");
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let body = json!({"announce":true}).to_string();
+    let req = format!("POST /ai/v1/ipfs/settings HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {OWNER}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    socket.write_all(req.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::select! {
+        _ = switch.entered.notified() => (),
+        _ = socket.read_to_end(&mut reply) => panic!("{}", String::from_utf8_lossy(&reply)),
+    }
+    assert_eq!(ipfs_file(&env)["announce"], true);
+    if disconnect {
+        socket.shutdown().await.unwrap();
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.is_empty());
+    }
+    switch.resume.notify_one();
+    if !disconnect {
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), switch.on.notified()).await;
+    assert_eq!(*switch.calls.lock().unwrap(), [false, true]);
+}
+
+#[tokio::test]
 async fn the_page_sets_the_limit_and_announcing_and_takes_a_model_out_and_back() {
     let f = Fixture::new();
     let k = Arc::new(Mutex::new(KuboState { blocks: f.blocks.clone(), ..KuboState::default() }));
@@ -1936,6 +2011,56 @@ async fn the_page_sets_the_limit_and_announcing_and_takes_a_model_out_and_back()
     assert_eq!((code, others(&v)), (200, vec!["registry index".to_string()]), "{v}");
     let (code, v) = env.post("/ai/v1/ipfs/unpin", json!({"cid": index.0, "requestedBy": "owner"})).await;
     assert_eq!((code, v["error"]["code"].as_str()), (404, Some("not_pinned")), "{v}");
+}
+
+async fn remove_pin(tag: &str, who: &str, retry: bool) {
+    let f = Fixture::new();
+    let k = Arc::new(Mutex::new(KuboState { blocks: f.blocks.clone(), ..Default::default() }));
+    let env = setup(tag, IndexRef::Cid(f.index_cid.clone()), vec![]).await;
+    let ipfs = ipfs_offer_with(kubo(k.clone()).await, 10_000_000, true);
+    env.offers.set_ipfs(Some(ipfs.clone()));
+    env.registry.index(Some(&ipfs)).await.unwrap();
+    let cid = f.cid_of("LICENSE");
+    let pin = json!({"cid": cid, "requestedBy": who});
+    assert_eq!(env.post("/ai/v1/ipfs/pins", pin.clone()).await.0, 201);
+    let (path, body) = if who == "model chat" {
+        ("/ai/v1/ipfs/models/chat", json!({"shared": false}))
+    } else {
+        ("/ai/v1/ipfs/unpin", pin)
+    };
+    if who == "model nonesuch" {
+        assert_eq!(env.post("/ai/v1/ipfs/models/nonesuch", json!({"shared": false})).await.0, 404);
+    }
+    if retry {
+        k.lock().unwrap().fail_gc_once = true;
+        let (code, v) = env.post(path, body.clone()).await;
+        assert_eq!(code, 502, "{v}");
+        assert!(v.to_string().contains("Remove again"));
+        assert!(k.lock().unwrap().blocks.contains_key(&cid));
+    }
+    let (code, v) = env.post(path, body).await;
+    assert_eq!(code, 200, "{v}");
+    assert!(!k.lock().unwrap().blocks.contains_key(&cid));
+}
+
+#[tokio::test]
+async fn unpin_own_label() {
+    remove_pin("owner-ctrl", "owner", false).await;
+}
+
+#[tokio::test]
+async fn unpin_label_of_unknown_model() {
+    remove_pin("orphan", "model nonesuch", false).await;
+}
+
+#[tokio::test]
+async fn unpin_real_model_again() {
+    remove_pin("retry-model", "model chat", true).await;
+}
+
+#[tokio::test]
+async fn unpin_again_after_failed_gc() {
+    remove_pin("retry-owner", "owner", true).await;
 }
 
 #[tokio::test]

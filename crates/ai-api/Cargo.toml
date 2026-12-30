@@ -79,7 +79,7 @@ ai-types = { path = "../ai-types", features = ["ts"] }
 # test time, so no private key sits in the repository.
 rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
 reqwest ={ version = "=0.12.28", default-features = false, features = ["json", "rustls-tls-manual-roots", "stream"] }
-tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 ts-rs.workspace = true
 

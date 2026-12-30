@@ -548,7 +548,7 @@ pub(crate) mod tests {
     }
 
     /// A computer with one NVIDIA L4 of 22.5 GiB, as nvidia-smi gives it.
-    fn l4() -> MachineProfile {
+    pub(crate) fn l4() -> MachineProfile {
         MachineProfile {
             os: Os::Linux,
             memory_bytes: 16 * GIB,

@@ -1759,6 +1759,31 @@ pub(crate) mod tests {
         panic!("{id} never came");
     }
 
+    fn gpu_after_download(fail: bool) {
+        let engines = Engines::new(SupervisorOptions::default()).unwrap();
+        let fit = Arc::new(Fit::new(&crate::fit::tests::l4()));
+        fit.admit("m", crate::fit::Need::files(2_500_000_000), false, |_| false).unwrap();
+        let slot = engines.add("m", ai_types::Modality::Chat, ai_types::Engine::LlamaCpp, vec![]).unwrap();
+        if fail {
+            slot.fail("download failed");
+        }
+        let usage = fit.usage(|name| engines.find(name).unwrap().state() == ai_engines::EngineState::Failed).unwrap();
+        assert_eq!(usage.models.is_empty(), fail);
+        let room = FitHolds(fit);
+        let result = room.hold("session", 23034u64 << 20);
+        assert_eq!(result.is_ok(), fail, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_engine_frees_gpu() {
+        gpu_after_download(true);
+    }
+
+    #[tokio::test]
+    async fn starting_engine_keeps_gpu() {
+        gpu_after_download(false);
+    }
+
     fn served_file(data: &Path) -> Vec<String> {
         serde_json::from_str(&std::fs::read_to_string(data.join("served.json")).unwrap()).unwrap()
     }
@@ -2453,6 +2478,72 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[tokio::test]
+    async fn switch_lifetime_disconnected() {
+        switch_lifetime(true).await;
+    }
+
+    #[tokio::test]
+    async fn switch_lifetime_connected() {
+        switch_lifetime(false).await;
+    }
+
+    async fn switch_lifetime(disconnect: bool) {
+        let data = temp_dir(if disconnect { "dropped-switch" } else { "held-switch" });
+        let inference = inference(&data, &attached_model());
+        let engines = inference.engines.clone();
+        let offers = Offers::new();
+        let rt = OfferRuntime::start(&Default::default(), inference, &data, offers.clone());
+        let switch = switch(&offers).await;
+        let ready = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while engines.find("tiny").map(|h| h.state()) != Some(ai_engines::EngineState::Ready) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        ready().await;
+        // An attached model has no stop task. Keep stop_all pending with
+        // a second engine whose shutdown we control.
+        let tiny = engines.find("tiny").unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        engines.add("slow", tiny.modality, tiny.engine, vec![]).unwrap().run_service(
+            "http://127.0.0.1:1".into(),
+            None,
+            async move {
+                entered.send(()).unwrap();
+                paused.await.unwrap();
+            },
+        );
+        let mut off = switch.set(Offer::Inference, false);
+        tokio::select! {
+            result = &mut off => panic!("expected a pending stop: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), waiting) => result.unwrap().unwrap(),
+        }
+        if disconnect {
+            drop(off);
+            resume.send(()).unwrap();
+        } else {
+            resume.send(()).unwrap();
+            off.await.unwrap();
+        }
+        assert_eq!(Choices::load(&data).get(Offer::Inference), Some(false));
+        // A detached stop owns parts until all engine handles are cleared.
+        drop(rt.inner.parts.lock().await);
+        let stopped = offers.state(Offer::Inference);
+        switch.set(Offer::Inference, true).await.unwrap();
+        let restarted = offers.state(Offer::Inference);
+        if running(&restarted) {
+            ready().await;
+        }
+        rt.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(stopped == OfferState::Off && running(&restarted), "{stopped:?} -> {restarted:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inference_stops_its_engines_and_starts_them_again() {
         let data = temp_dir("inference");
@@ -2645,6 +2736,7 @@ pub(crate) mod tests {
             .unwrap();
         switch.set(Offer::Ipfs, false).await.unwrap();
         switch.set(Offer::Ipfs, true).await.unwrap();
+        assert_eq!(Choices::load(&data).get(Offer::Ipfs), None, "a restart isn't a change to the offer choice");
         let up = wait_for(&offers, Offer::Ipfs, running).await;
         assert!(up.detail().unwrap().contains("announcing nothing"), "{up:?}");
         assert_eq!(offers.ipfs().unwrap().pinner.limit(), 1_000_000_000, "the config's limit again");

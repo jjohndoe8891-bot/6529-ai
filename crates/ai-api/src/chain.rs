@@ -1744,10 +1744,26 @@ mod tests {
         assert_eq!(channel_lifetime(None, Some(1), m), Ok(h + 600_000));
         assert_eq!(channel_lifetime(Some(2), None, m), Ok(48 * h + 600_000));
         assert_eq!(channel_lifetime(None, Some(1), 3 * h), Ok(4 * h), "a wider margin on a fast chain clock");
-        assert_eq!(channel_lifetime(Some(90), None, m), Ok(MAX_LIFETIME_MS), "no margin past the most");
+        assert_eq!(channel_lifetime(Some(90), None, m), Ok(MAX_LIFETIME_MS - m), "a margin inside the most");
         assert!(channel_lifetime(None, Some(0), m).is_err());
         assert!(channel_lifetime(Some(91), None, m).is_err());
         assert!(channel_lifetime(Some(1), Some(1), m).is_err());
+    }
+
+    /// The chain takes a channel whose end is at most 90 days past the
+    /// block it opens in. A block can be dated behind this computer's clock.
+    #[test]
+    fn a_90_day_channel_opens_from_a_clock_that_runs_ahead() {
+        let now = 1_796_774_400_000_u64;
+        for (days, ahead) in [(89, 30_000), (90, 0), (90, 30_000), (90, 5 * 60_000)] {
+            let expires_at = now + channel_lifetime(Some(days), None, OPEN_MARGIN_MS).unwrap();
+            let block = now - ahead;
+            assert!(
+                expires_at - block <= MAX_LIFETIME_MS,
+                "{days} days, clock {ahead} ms ahead: {} ms past the most",
+                expires_at - block - MAX_LIFETIME_MS
+            );
+        }
     }
 
     #[test]
