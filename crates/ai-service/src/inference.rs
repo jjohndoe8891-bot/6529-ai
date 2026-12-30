@@ -487,7 +487,7 @@ impl Inference {
 }
 
 /// Whether `name`'s engine failed, so it holds no memory.
-fn failed(engines: &Engines, name: &str) -> bool {
+pub(crate) fn failed(engines: &Engines, name: &str) -> bool {
     engines.find(name).is_some_and(|h| h.state() == EngineState::Failed)
 }
 

@@ -654,7 +654,7 @@ impl Inner {
         let host = HostOffer::new(BTreeMap::new(), checkpoints, range, proxy)
             .with_activity(self.inference.engines.activity())
             .with_owner_key(owner_key)
-            .with_gpu_room(Arc::new(FitHolds(self.inference.fit())));
+            .with_gpu_room(Arc::new(FitHolds(self.inference.fit(), self.inference.engines.clone())));
         self.offers.set_host(Some(Arc::new(host)));
         let watch = match &by {
             NetBy::Helper(client, hello) => Some(
@@ -1374,11 +1374,11 @@ fn backend(
 }
 
 /// The fit check, as the host offer holds each session's GPU in it.
-struct FitHolds(Arc<Fit>);
+struct FitHolds(Arc<Fit>, ai_engines::Engines);
 
 impl GpuRoom for FitHolds {
     fn hold(&self, session: &str, bytes: u64) -> Result<(), String> {
-        self.0.hold(session, bytes)
+        self.0.hold_counting(session, bytes, |name| crate::inference::failed(&self.1, name))
     }
 
     fn release(&self, session: &str) {
@@ -1780,6 +1780,31 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("{id} never came");
+    }
+
+    fn gpu_after_download(fail: bool) {
+        let engines = Engines::new(SupervisorOptions::default()).unwrap();
+        let fit = Arc::new(Fit::new(&crate::fit::tests::l4()));
+        fit.admit("m", crate::fit::Need::files(2_500_000_000), false, |_| false).unwrap();
+        let slot = engines.add("m", ai_types::Modality::Chat, ai_types::Engine::LlamaCpp, vec![]).unwrap();
+        if fail {
+            slot.fail("download failed");
+        }
+        let usage = fit.usage(|name| engines.find(name).unwrap().state() == ai_engines::EngineState::Failed).unwrap();
+        assert_eq!(usage.models.is_empty(), fail);
+        let room = FitHolds(fit, engines);
+        let result = room.hold("session", 23034u64 << 20);
+        assert_eq!(result.is_ok(), fail, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_engine_frees_gpu() {
+        gpu_after_download(true);
+    }
+
+    #[tokio::test]
+    async fn starting_engine_keeps_gpu() {
+        gpu_after_download(false);
     }
 
     fn served_file(data: &Path) -> Vec<String> {
