@@ -466,4 +466,102 @@ mod tests {
         );
         assert_eq!(decode("AT&T"), "AT&T");
     }
+
+    /// A page cut off inside a tag, whatever character comes last. The HTML
+    /// standard drops the unfinished tag.
+    #[test]
+    fn a_tag_the_page_ends_inside_is_dropped() {
+        assert_eq!(text("<p>a</p><b e"), "a");
+        for end in ["<b é", "<a href=\"/caf\u{fffd}", "</日", "<日", "<img alt=\"a red döör\""] {
+            let got = std::panic::catch_unwind(|| text(&format!("<p>a</p>{end}")));
+            let want = if end == "<日" { "a\n<日" } else { "a" };
+            assert_eq!(got.ok().as_deref(), Some(want), "{end:?}");
+        }
+    }
+
+    /// A quote opens a value only right after an attribute's "=". One
+    /// anywhere else in a tag is part of a name or of an unquoted value.
+    #[test]
+    fn a_stray_quote_in_a_tag_leaves_the_rest_of_the_page() {
+        for tag in [
+            "<a title=Bobs href=x>",
+            "<a title=Bob's href=x>",
+            "<a href=\"x\"\">",
+            "<a href=x title=5\">",
+            "<a ' href=x>",
+        ] {
+            assert_eq!(
+                text(&format!("<p>{tag}y</a></p><p>It's the rest.</p>")),
+                "[y](https://example.com/docs/x)\nIt's the rest.",
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_value_may_hold_any_other_character() {
+        for tag in
+            ["<a title=\"a > b's\" href=x>", "<a title = 'a > \"b\"' href=x>", "<a title=\"\" href=\"x\"class='>'>"]
+        {
+            assert_eq!(text(&format!("{tag}y</a> z")), "[y](https://example.com/docs/x) z", "{tag}");
+        }
+        assert_eq!(text("<a title=\"a > b href=x>y</a><p>never closed"), "");
+    }
+
+    #[test]
+    fn a_link_around_a_block_after_spaces_in_pre_keeps_its_whole_text() {
+        let page = |lead: &str, inner: &str| {
+            text(&format!("<pre>{lead}<a href=\"https://x.example/\"><p>{inner}</p></a></pre>"))
+        };
+        assert_eq!(page("a ", "日本"), "a\n[日本](https://x.example/)");
+        assert_eq!(page("a   ", "abcd"), "a\n[abcd](https://x.example/)");
+        assert_eq!(page("a   ", "日本"), "a\n[日本](https://x.example/)");
+    }
+
+    /// In an attribute, a name followed by "=" with no ";" is a query's
+    /// next field, not a character.
+    #[test]
+    fn a_links_query_keeps_fields_named_like_characters() {
+        let link = |href: &str| text(&format!("<a href=\"{href}\">x</a>"));
+        assert_eq!(link("/s?q=1&amp;reg=us"), "[x](https://example.com/s?q=1&reg=us)");
+        for name in ["reg", "copy", "times", "pound", "lt", "amp", "euro"] {
+            assert_eq!(link(&format!("/s?q=1&{name}=us")), format!("[x](https://example.com/s?q=1&{name}=us)"));
+        }
+    }
+
+    #[test]
+    fn characters_in_attributes_still_decode() {
+        let alt = |alt: &str| text(&format!("<p><img alt=\"{alt}\"></p>"));
+        assert_eq!(alt("&copy; 2026 A&amp;B &#174;= &reg;= &times"), "[image: © 2026 A&B ®= ®= ×]");
+        // Text isn't an attribute: a browser decodes it there.
+        assert_eq!(text("<p>&copy=2026</p>"), "©=2026");
+    }
+
+    /// `</head>` and `<body>` may both be left out. The head ends at the
+    /// first tag or text that can't be in it.
+    #[test]
+    fn a_head_with_neither_its_end_nor_a_body_ends_at_the_first_content() {
+        let page = |rest: &str| {
+            let p = to_text(&format!("<html><head><meta charset=utf-8><title>T</title>{rest}"), None);
+            (p.title, p.text)
+        };
+        let want = (Some("T".to_string()), "One\nTwo".to_string());
+        assert_eq!(page("</head><body><p>One</p><p>Two</p>"), want);
+        assert_eq!(page("<body><p>One</p><p>Two</p>"), want);
+        assert_eq!(page("</head><p>One</p><p>Two</p>"), want);
+        assert_eq!(page("<p>One</p><p>Two</p>"), want);
+        assert_eq!(page("\n<style>p{}</style>\nOne<p>Two</p>"), want);
+        assert_eq!(page("<svg><text>drawn</text></svg><p>One</p><p>Two</p>"), want);
+    }
+
+    #[test]
+    fn what_belongs_in_a_head_does_not_end_it() {
+        let page = to_text(
+            "<head>\n <!-- note --><base href=x><link rel=a><meta name=b><style>p{}</style><script>s()</script>\
+             <noscript><p>no script</p></noscript><template><p>later</p></template></p>\n<title>T</title>\n</head><p>b</p>",
+            None,
+        );
+        assert_eq!((page.title.as_deref(), page.text.as_str()), (Some("T"), "b"));
+        assert_eq!(text("<head><head><body>b"), "b");
+    }
 }

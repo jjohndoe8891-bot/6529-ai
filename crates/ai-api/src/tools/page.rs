@@ -265,4 +265,20 @@ mod tests {
         assert_eq!(decode(&[0x63, 0x61, 0x66, 0xe9], "text/plain; charset=ISO-8859-1"), "café");
         assert_eq!(decode("café".as_bytes(), "text/plain; charset=iso-8859-1"), "café");
     }
+
+    /// Web pages that say Latin-1 or ASCII are read as windows-1252, as
+    /// browsers do.
+    #[test]
+    fn a_windows_1252_pages_quotes_dashes_and_euro_are_read() {
+        for charset in ["windows-1252", "ISO-8859-1", "latin1", "us-ascii"] {
+            let ct = format!("text/html; charset={charset}");
+            assert_eq!(decode(b"caf\xe9 \xa3\xff", &ct), "café £ÿ", "{charset}");
+            assert_eq!(decode(b"\x93It\x92s\x94 \x96 \x80\x35\x85", &ct), "“It’s” – €5…", "{charset}");
+        }
+        let all: Vec<u8> = (0x80..=0x9f).collect();
+        assert_eq!(
+            decode(&all, "text/plain; charset=windows-1252"),
+            "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ"
+        );
+    }
 }

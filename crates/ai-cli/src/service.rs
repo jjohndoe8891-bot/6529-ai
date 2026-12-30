@@ -666,11 +666,28 @@ mod tests {
 
     #[test]
     fn stop_of_a_stopped_or_missing_service_runs_nothing_more() {
-        let s = Stand::new(vec![("launchctl print", code(0, LOADED_IDLE))]);
+        let mut s = Stand::new(vec![("launchctl print", code(113, "")), ("launchctl print", code(113, ""))]);
+        s.files.push(PathBuf::from("/Users/a/Library/LaunchAgents/io.6529.ai.plist"));
         assert_eq!(stop(&mac(), &s, None).unwrap(), "6529 AI is stopped already.\n");
-        assert_eq!(s.ran().len(), 1);
+        assert!(s.ran().iter().all(|l| l.starts_with("launchctl print")), "{:?}", s.ran());
         let s = Stand::new(vec![("launchctl print", code(113, ""))]);
         assert!(stop(&mac(), &s, None).unwrap_err().contains("Open 6529 AI from Applications"));
+    }
+
+    #[test]
+    fn stop_on_a_mac_boots_out_a_service_launchd_would_start_again() {
+        let crashed =
+            "gui/501/io.6529.ai = {\n\tactive count = 0\n\tstate = spawn scheduled\n\tlast exit code = 1\n}\n";
+        for print in [crashed, LOADED_IDLE] {
+            let s = Stand::new(vec![
+                ("launchctl print", code(0, print)),
+                ("launchctl print", code(0, print)),
+                ("launchctl bootout gui/501/io.6529.ai", code(0, "")),
+                ("launchctl print", code(113, "")),
+                ("launchctl print", code(113, "")),
+            ]);
+            assert_eq!(stop(&mac(), &s, None).unwrap(), "Stopped 6529 AI.\n", "it ran {:?}", s.ran());
+        }
     }
 
     const SERVICE_ROW: &str = "\"6529-ai.exe\",\"7316\",\"Services\",\"0\",\"60,512 K\"\r\n";

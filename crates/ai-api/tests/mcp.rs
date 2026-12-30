@@ -21,7 +21,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 const OWNER: &str = "owner-token-for-mcp-tests";
@@ -551,6 +551,74 @@ async fn a_streamed_call_reports_progress_while_it_waits_for_the_owner() {
     assert!(!work.join("notes.txt").exists());
 }
 
+/// A `write_file` call as a stream, read as far as its headers.
+async fn streamed_write(env: &Env, key: &str, path: &str) -> reqwest::Response {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let call = rpc(12, "tools/call", json!({"name": "write_file", "arguments": {"path": path, "content": "new"}}));
+    let sent = client
+        .post(format!("{}/mcp", env.api))
+        .bearer_auth(key)
+        .header("accept", "application/json, text/event-stream")
+        .json(&call)
+        .send();
+    sent.await.unwrap()
+}
+
+/// The person allows the one call that waits.
+async fn allow_the_one_waiting(env: &Env) {
+    let id = waiting(env, 1).await[0]["id"].as_str().unwrap().to_string();
+    let (s, _) = env.post(&format!("/ai/v1/mcp/approvals/{id}"), json!({"answer": "allow"})).await;
+    assert_eq!(s, 200);
+}
+
+async fn setup_streams(tag: &str) -> (Env, String, PathBuf) {
+    let env = setup(tag).await;
+    let (_, key) = env.key("app", true);
+    env.post("/ai/v1/mcp/settings", json!({"on": true})).await;
+    let (_, work) = shared_folder(&env).await;
+    env.state.mcp.set_wait(Duration::from_secs(20));
+    (env, key, work)
+}
+
+#[tokio::test]
+async fn a_streamed_call_whose_app_left_runs_only_when_it_comes_again() {
+    let (env, key, work) = setup_streams("stream-left").await;
+
+    // An app that stays gets its write.
+    let kept = streamed_write(&env, &key, "kept.txt").await;
+    allow_the_one_waiting(&env).await;
+    assert!(kept.text().await.unwrap().contains("\"isError\":false"));
+    assert!(work.join("kept.txt").exists());
+
+    let left = streamed_write(&env, &key, "left.txt").await;
+    waiting(&env, 1).await;
+    drop(left);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    allow_the_one_waiting(&env).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!work.join("left.txt").exists(), "the call ran with no app to answer");
+    let again = streamed_write(&env, &key, "left.txt").await.text().await.unwrap();
+    assert!(again.contains("\"isError\":false"), "the yes still holds for the same call: {again}");
+    assert!(work.join("left.txt").exists());
+}
+
+#[tokio::test]
+async fn an_app_that_sends_a_dropped_call_again_gets_its_result_after_one_yes() {
+    let (env, key, _) = setup_streams("stream-retry").await;
+    // Either call could hear the yes first, so once proves little.
+    for round in 0..20 {
+        let path = format!("retry-{round}.txt");
+        let left = streamed_write(&env, &key, &path).await;
+        waiting(&env, 1).await;
+        drop(left);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let again = streamed_write(&env, &key, &path).await;
+        allow_the_one_waiting(&env).await;
+        let again = again.text().await.unwrap();
+        assert!(again.contains("\"isError\":false"), "round {round}: {again}");
+    }
+}
+
 #[tokio::test]
 async fn a_yes_covers_the_folder_shown_and_a_new_share_asks_again() {
     let env = setup("folder-yes").await;
@@ -890,6 +958,204 @@ async fn a_2026_server_is_reached_with_its_version_and_lists_and_calls() {
     assert_eq!((s, v["text"].as_str()), (200, Some("modern says hi")), "{v}");
     let (s, v) = env.post(&format!("/ai/v1/mcp/servers/{id}/refresh"), json!({})).await;
     assert_eq!((s, v["state"].as_str()), (200, Some("ready")));
+}
+
+#[tokio::test]
+async fn an_add_after_a_restart_never_replaces_a_list_with_a_typo() {
+    let env = setup("broken-list").await;
+    let (url, _) = stand_in(true).await;
+    let add = |name: &str| json!({"name": name, "url": url, "token": TOKEN});
+    let (s, v) = env.post("/ai/v1/mcp/servers", add("First")).await;
+    assert_eq!(s, 201, "{v}");
+    let list = env.dir.join("mcp-servers.json");
+    let secret = env.dir.join("keys").join(format!("mcp-server-{}.json", v["id"].as_str().unwrap()));
+    let typo = std::fs::read_to_string(&list).unwrap().replacen(',', ",,", 1);
+    std::fs::write(&list, &typo).unwrap();
+
+    let state = ApiState::with_offers(
+        Engines::new(SupervisorOptions::default()).unwrap(),
+        Arc::new(Store::open_in_memory().unwrap()),
+        OWNER.into(),
+        Mode::Local,
+        Offers::new(),
+        Some(env.dir.clone()),
+    )
+    .unwrap();
+    let running = serve_local(state.clone(), 0).await.unwrap();
+    let api = format!("http://127.0.0.1:{}", running.port);
+    let again = Env { api, client: env.client.clone(), state, dir: env.dir.clone(), _running: running };
+    let (s, v) = again.post("/ai/v1/mcp/servers", add("Second")).await;
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), typo, "the add replaced the list: HTTP {s}");
+    assert!(secret.exists(), "the first server's token file is gone");
+    assert_eq!(s, 500, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("mcp-servers.json"), "{v}");
+}
+
+/// A way to the stand-in at `url` that stops answering while `silent`
+/// holds true: it keeps every connection open and passes nothing on.
+async fn through_a_gate(url: &str, silent: tokio::sync::watch::Receiver<bool>) -> String {
+    let to = url.trim_start_matches("http://").trim_end_matches("/mcp").to_string();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = l.accept().await {
+            let (to, mut silent) = (to.clone(), silent.clone());
+            tokio::spawn(async move {
+                let mut far = tokio::net::TcpStream::connect(to).await.unwrap();
+                tokio::select! {
+                    biased;
+                    _ = silent.wait_for(|s| *s) => {}
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+#[tokio::test]
+async fn a_server_that_answers_is_called_while_another_is_slow_to_connect() {
+    let env = setup("slow-neighbour").await;
+    let (silence, silent) = tokio::sync::watch::channel(false);
+    let (url, _) = stand_in(true).await;
+    let slow_url = through_a_gate(&url, silent).await;
+    let (s, slow) = env.post("/ai/v1/mcp/servers", json!({"name": "Slow", "url": slow_url, "token": TOKEN})).await;
+    assert_eq!(s, 201, "{slow}");
+    let (s, ready) = env.post("/ai/v1/mcp/servers", json!({"name": "Ready", "url": url, "token": TOKEN})).await;
+    assert_eq!(s, 201, "{ready}");
+    let call = format!("/ai/v1/mcp/servers/{}/call", ready["id"].as_str().unwrap());
+    let echo = || env.post(&call, json!({"tool": "echo", "arguments": {}}));
+    assert_eq!(echo().await.0, 200, "with both servers answering");
+
+    silence.send(true).unwrap();
+    let again = format!("/ai/v1/mcp/servers/{}/refresh", slow["id"].as_str().unwrap());
+    let connecting = env.post(&again, json!({}));
+    tokio::pin!(connecting);
+    assert!(tokio::time::timeout(Duration::from_millis(500), &mut connecting).await.is_err(), "it must be connecting");
+    tokio::select! {
+        r = tokio::time::timeout(Duration::from_secs(5), echo()) => {
+            assert_eq!(r.expect("the call to Ready waited for Slow").0, 200);
+        }
+        _ = &mut connecting => panic!("Slow answered"),
+    }
+}
+
+/// A stand-in MCP server that runs as a command, when `FAKE_PRESENCE`
+/// gives an address; else a test that does nothing. It connects there,
+/// answers nothing before a byte comes back, and keeps that connection
+/// open for as long as it runs.
+#[test]
+fn command_stand_in() {
+    use std::io::{BufRead, Read, Write};
+    let Ok(address) = std::env::var("FAKE_PRESENCE") else { return };
+    let mut presence = std::net::TcpStream::connect(address).unwrap();
+    presence.read_exact(&mut [0u8; 1]).unwrap();
+    let say = |line: String| {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").unwrap();
+        out.flush().unwrap();
+    };
+    // Ends the line libtest began.
+    say(String::new());
+    for line in std::io::stdin().lock().lines() {
+        let Ok(m) = serde_json::from_str::<Value>(&line.unwrap()) else { continue };
+        let result = match m["method"].as_str() {
+            Some("server/discover") => {
+                json!({"resultType": "complete", "supportedVersions": [MODERN_VERSION], "capabilities": {"tools": {}}})
+            }
+            _ => json!({"resultType": "complete", "tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}),
+        };
+        say(json!({"jsonrpc": "2.0", "id": m["id"], "result": result}).to_string());
+    }
+    std::process::exit(0);
+}
+
+/// A process of the command stand-in, as its connection shows it.
+struct Process(tokio::net::TcpStream);
+
+impl Process {
+    async fn answer(&mut self) {
+        self.0.write_all(b"!").await.unwrap();
+    }
+
+    async fn ends_within(&mut self, d: Duration) -> bool {
+        tokio::time::timeout(d, self.0.read(&mut [0u8; 1])).await.is_ok()
+    }
+}
+
+/// Adds the command stand-in: where its processes connect, its path in
+/// the API, and its first process.
+async fn command_server(env: &Env) -> (TcpListener, String, Process) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let body = json!({"name": "Command", "command": std::env::current_exe().unwrap(),
+        "args": ["--exact", "command_stand_in", "--nocapture", "--test-threads=1"],
+        "env": [{"name": "FAKE_PRESENCE", "value": l.local_addr().unwrap().to_string()}]});
+    let (added, first) = tokio::join!(env.post("/ai/v1/mcp/servers", body), async {
+        let mut p = Process(l.accept().await.unwrap().0);
+        p.answer().await;
+        p
+    });
+    assert_eq!((added.0, added.1["state"].as_str()), (201, Some("ready")), "{}", added.1);
+    (l, format!("/ai/v1/mcp/servers/{}", added.1["id"].as_str().unwrap()), first)
+}
+
+#[tokio::test]
+async fn connect_again_starts_no_server_that_is_off() {
+    let env = setup("again-off").await;
+    let (l, server, mut first) = command_server(&env).await;
+    let (s, _) = env.post(&server, json!({"on": false})).await;
+    assert_eq!(s, 200);
+    assert!(first.ends_within(Duration::from_secs(5)).await, "turning a server off ends it");
+    let again = format!("{server}/refresh");
+    tokio::select! {
+        _ = l.accept() => panic!("Connect again started a server that is off"),
+        (s, v) = env.post(&again, json!({})) => {
+            assert_eq!((s, v["error"]["code"].as_str()), (403, Some("tool_off")), "{v}");
+        }
+    }
+}
+
+/// Connects again, runs `meanwhile` before the server answers, and gives
+/// the new process.
+async fn during_a_connect(env: &Env, meanwhile: impl AsyncFnOnce(&str)) -> (u16, Process) {
+    let (l, server, _first) = command_server(env).await;
+    let again = format!("{server}/refresh");
+    let ((s, _), p) = tokio::join!(env.post(&again, json!({})), async {
+        let mut p = Process(l.accept().await.unwrap().0);
+        meanwhile(&server).await;
+        p.answer().await;
+        p
+    });
+    (s, p)
+}
+
+#[tokio::test]
+async fn a_server_left_on_keeps_running_after_connect_again() {
+    let env = setup("again-on").await;
+    let (s, mut p) = during_a_connect(&env, async |_| {}).await;
+    assert_eq!(s, 200);
+    assert!(!p.ends_within(Duration::from_secs(1)).await);
+}
+
+#[tokio::test]
+async fn a_server_turned_off_while_it_connects_ends() {
+    let env = setup("off-midway").await;
+    let (_, mut p) = during_a_connect(&env, async |server| {
+        assert_eq!(env.post(server, json!({"on": false})).await.0, 200);
+    })
+    .await;
+    assert!(p.ends_within(Duration::from_secs(5)).await, "the server still runs though it is off");
+}
+
+#[tokio::test]
+async fn a_server_removed_while_it_connects_ends() {
+    let env = setup("removed-midway").await;
+    let (_, mut p) = during_a_connect(&env, async |server| {
+        assert_eq!(env.owner(reqwest::Method::DELETE, server, None).await.0, 200);
+    })
+    .await;
+    assert!(p.ends_within(Duration::from_secs(5)).await, "the server still runs though it was removed");
 }
 
 // --- The bridge --------------------------------------------------------------

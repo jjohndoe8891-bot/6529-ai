@@ -49,6 +49,11 @@ fn answer(path: &str) -> Response<Full<Bytes>> {
         "/long" => page(200, "text/plain", "0123456789".repeat(3000).into_bytes()),
         "/big" => page(200, "text/plain", vec![b'a'; (2 << 20) + 1000]),
         "/pdf" => page(200, "application/pdf", b"%PDF-1.7".to_vec()),
+        "/cut-in-tag" => page(200, "text/html; charset=utf-8", "<p>Before.</p><b é".into()),
+        "/cut-in-ascii-tag" => page(200, "text/html; charset=utf-8", "<p>Before.</p><b e".into()),
+        "/big-cut-in-tag" => {
+            page(200, "text/html; charset=utf-8", format!("<p>Before.</p><a title=\"{}", "é".repeat(1 << 20)).into())
+        }
         "/moved" => Response::builder().status(302).header("location", "/page").body(Full::new(Bytes::new())).unwrap(),
         _ => page(404, "text/html", b"<p>no such page</p>".to_vec()),
     }
@@ -322,6 +327,75 @@ async fn a_long_page_comes_in_parts_and_a_big_one_is_cut() {
 }
 
 #[tokio::test]
+async fn a_page_that_ends_inside_an_ascii_tag_is_read() {
+    reads_the_text_before("tag-ascii", "/cut-in-ascii-tag").await;
+}
+
+#[tokio::test]
+async fn a_page_that_ends_inside_a_tag_after_a_non_ascii_character_is_read() {
+    reads_the_text_before("tag-accent", "/cut-in-tag").await;
+}
+
+#[tokio::test]
+async fn a_page_over_the_limit_that_is_cut_inside_a_tag_is_read() {
+    reads_the_text_before("tag-big", "/big-cut-in-tag").await;
+}
+
+async fn reads_the_text_before(tag: &str, path: &str) {
+    let env = setup(tag).await;
+    let site = site().await;
+    reach_loopback(&env, None);
+    env.post("/ai/v1/tools/settings", json!({"readPage": true})).await;
+    let url = format!("{}/ai/v1/tools/read-page", env.api);
+    let sent =
+        env.client.post(url).bearer_auth(OWNER).json(&json!({"url": format!("http://{site}{path}")})).send().await;
+    let reply = sent.expect("the service answers the call");
+    assert_eq!(reply.status(), 200);
+    let v: Value = reply.json().await.unwrap();
+    assert_eq!(v["text"], "Before.");
+}
+
+#[tokio::test]
+async fn a_champions_wake_ends_when_a_source_ends_inside_an_ascii_tag() {
+    wake_ends("wake-ascii", "/cut-in-ascii-tag").await;
+}
+
+#[tokio::test]
+async fn a_champions_wake_ends_when_a_source_ends_inside_a_tag_after_a_non_ascii_character() {
+    wake_ends("wake-accent", "/cut-in-tag").await;
+}
+
+/// Wakes a champion with one source, as its schedule does, and checks that
+/// the wake reads the source and gets to its end. No model answers here, so
+/// that end is a note of the problem.
+async fn wake_ends(tag: &str, path: &str) {
+    use ai_api::champions::charter::{Charter, Limits, Source, StoreDecl};
+    use ai_api::champions::{wake, NewChampion};
+    let env = setup(tag).await;
+    let (site, cert) = https_site().await;
+    reach_loopback(&env, Some(vec![cert]));
+    let new = NewChampion {
+        name: "Scribe".into(),
+        passphrase: "a long passphrase".into(),
+        charter: Charter {
+            purpose: "Keep notes.".into(),
+            sources: vec![Source { url: format!("https://{site}{path}"), trusted: true }],
+            stores: vec![StoreDecl { name: "notes".into(), encrypted: false }],
+            limits: Limits::default(),
+        },
+        every_minutes: 60,
+        model: "qwen".into(),
+        founder: None,
+    };
+    let champion = env.state.champions.create(new).await.unwrap();
+    let (state, c) = (env.state.clone(), champion.clone());
+    let ended = tokio::spawn(async move { wake::wake(&state, &c, "its schedule").await }).await;
+    let log: Vec<String> = champion.log_tail(20).iter().map(|e| format!("{}: {}", e.kind, e.text)).collect();
+    assert_eq!(champion.doing(), None, "the wake is over; its task ended with {ended:?}, its log is {log:?}");
+    assert!(log.iter().any(|l| l.starts_with("read: Read ") && l.contains("7 characters")), "{log:?}");
+}
+
+#[tokio::test]
 async fn what_the_reader_cannot_read_fails_with_the_reason() {
     let env = setup("fail").await;
     let site = site().await;
@@ -586,6 +660,8 @@ async fn the_data_folder_and_unsuitable_folders_are_never_picked() {
 #[derive(Default)]
 struct FakeSandbox {
     calls: std::sync::Mutex<Vec<String>>,
+    /// How long it takes to make a session.
+    create_time: std::sync::Mutex<Duration>,
 }
 
 impl FakeSandbox {
@@ -607,6 +683,8 @@ impl ai_host::Backend for FakeSandbox {
         Box::pin(async move {
             let allow = spec.process.argv.join(" ");
             self.calls.lock().unwrap().push(format!("create {} {} {allow}", spec.id, spec.image.path));
+            let time = *self.create_time.lock().unwrap();
+            tokio::time::sleep(time).await;
             Ok(())
         })
     }
@@ -782,6 +860,65 @@ async fn a_session_reaches_the_hosts_settings_list_and_stops_when_idle() {
     assert_eq!(sandbox.calls().iter().filter(|c| c.starts_with("create chat-hosts1")).count(), 2);
 }
 
+/// A chat's first run in a session that takes a while to be made, then its
+/// idle stop. With `leave`, the client goes away while it is made.
+async fn idle_stop_after_a_slow_first_run(tag: &str, leave: bool) {
+    let env = setup(tag).await;
+    let sandbox = vm_offer(&env);
+    *sandbox.create_time.lock().unwrap() = Duration::from_millis(600);
+    env.post("/ai/v1/tools/settings", json!({"runCode": true})).await;
+    env.state.tools.runs.set_idle(Duration::from_millis(400));
+    let run = env.post("/ai/v1/tools/run", json!({"chat": "slow1", "language": "python", "code": "1"}));
+    if leave {
+        // Dropping the request closes its connection, as Stop in the page does.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), run).await.is_err(),
+            "the session is still being made"
+        );
+    } else {
+        assert_eq!(run.await.0, 200);
+    }
+    let started = std::time::Instant::now();
+    while !sandbox.calls().contains(&"start chat-slow1".to_string()) {
+        assert!(started.elapsed() < Duration::from_secs(10), "the session never started: {:?}", sandbox.calls());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    while !sandbox.calls().contains(&"destroy chat-slow1".to_string()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "idle for 25 times its limit and still running: {:?}, held: {:?}",
+            sandbox.calls(),
+            env.state.tools.runs.sessions().await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_made_slowly_stops_when_idle() {
+    idle_stop_after_a_slow_first_run("run-waits", false).await;
+}
+
+#[tokio::test]
+async fn a_session_whose_client_left_while_it_was_made_stops_when_idle() {
+    idle_stop_after_a_slow_first_run("run-leaves", true).await;
+}
+
+/// The page asks for the end of a deleted chat's session: it ends too when
+/// the client left while it was made.
+#[tokio::test]
+async fn a_session_whose_client_left_while_it_was_made_ends_when_the_page_asks() {
+    let env = setup("run-leaves-stop").await;
+    let sandbox = vm_offer(&env);
+    *sandbox.create_time.lock().unwrap() = Duration::from_millis(600);
+    env.post("/ai/v1/tools/settings", json!({"runCode": true})).await;
+    let run = env.post("/ai/v1/tools/run", json!({"chat": "slow1", "language": "python", "code": "1"}));
+    assert!(tokio::time::timeout(Duration::from_millis(200), run).await.is_err(), "the session is still being made");
+    let (s, v) = env.post("/ai/v1/tools/run/stop", json!({"chat": "slow1"})).await;
+    assert_eq!((s, v["stopped"].as_bool()), (200, Some(true)));
+    assert!(sandbox.calls().contains(&"destroy chat-slow1".to_string()), "{:?}", sandbox.calls());
+}
+
 // --- Search the web ---------------------------------------------------------------
 
 /// A made-up key: it opens nothing anywhere.
@@ -928,6 +1065,47 @@ async fn a_search_needs_a_key_goes_through_the_proxy_and_no_reply_or_record_hold
         let (s, _) = env.post("/ai/v1/tools/search/key", bad).await;
         assert_eq!(s, 400);
     }
+}
+
+/// Replaces a kept Brave key with one for `provider` while `tools.json`
+/// can or can't be written, then checks that a key the reply accounts for
+/// is still kept: the new one when it says so, else the old one.
+async fn a_key_is_kept_after_a_replacement(tag: &str, provider: &str, writable: bool) {
+    let env = setup(tag).await;
+    let (s, v) = env.post("/ai/v1/tools/search/key", json!({"provider": "brave", "key": "old-key"})).await;
+    assert_eq!(s, 200, "{v}");
+    if !writable {
+        // A folder in the file's place: no write can replace it.
+        std::fs::remove_file(env.dir.join("tools.json")).unwrap();
+        std::fs::create_dir(env.dir.join("tools.json")).unwrap();
+    }
+    let (s, v) = env.post("/ai/v1/tools/search/key", json!({"provider": provider, "key": "new-key"})).await;
+    let (_, now) = env.get("/ai/v1/tools").await;
+    let kept = |p: &str| std::fs::read_to_string(env.dir.join(format!("keys/search-{p}.key"))).ok();
+    let (used, key) = if s == 200 { (provider, "new-key\n") } else { ("brave", "old-key\n") };
+    assert_eq!(
+        (now["search"].clone(), kept(used).as_deref()),
+        (json!({"provider": used, "keyed": true}), Some(key)),
+        "the answer was {s} {v}"
+    );
+    let other = if used == "brave" { "tavily" } else { "brave" };
+    assert_eq!(kept(other), None, "no other key stays behind");
+}
+
+#[tokio::test]
+async fn a_replaced_search_key_is_kept() {
+    a_key_is_kept_after_a_replacement("key-same", "brave", true).await;
+    a_key_is_kept_after_a_replacement("key-other", "tavily", true).await;
+}
+
+#[tokio::test]
+async fn another_providers_key_that_cannot_be_kept_leaves_the_old_one() {
+    a_key_is_kept_after_a_replacement("key-other-fails", "tavily", false).await;
+}
+
+#[tokio::test]
+async fn replacing_a_search_key_never_leaves_none_when_the_settings_cannot_be_written() {
+    a_key_is_kept_after_a_replacement("key-same-fails", "brave", false).await;
 }
 
 // --- The place for chats' folders --------------------------------------------------

@@ -325,4 +325,31 @@ mod tests {
         assert!(check_key("two words").is_err());
         assert!(check_key(&"k".repeat(513)).is_err());
     }
+
+    #[test]
+    fn a_less_than_sign_in_a_results_text_stays_with_what_follows() {
+        let tavily = |text: &str| {
+            let v = json!({"results": [{"title": text, "url": "https://t.example/", "content": text}]});
+            let r = parse(SearchProvider::Tavily, &v, 5).remove(0);
+            assert_eq!(r.title, r.text);
+            r.text
+        };
+        assert_eq!(tavily("if a > b then stop"), "if a > b then stop");
+        assert_eq!(tavily("if a < b then stop"), "if a < b then stop");
+        assert_eq!(tavily("a Vec<String> holds text"), "a Vec<String> holds text");
+        assert_eq!(tavily("for i<n; i++"), "for i<n; i++");
+    }
+
+    #[test]
+    fn only_the_marks_go_from_a_brave_result() {
+        let brave = |text: &str| {
+            let v = json!({"web": {"results": [{"title": text, "url": "https://b.example/", "description": text}]}});
+            let r = parse(SearchProvider::Brave, &v, 5).remove(0);
+            assert_eq!(r.title, r.text);
+            r.text
+        };
+        assert_eq!(brave("a <strong>Vec</strong>&lt;String&gt; &amp; more"), "a Vec<String> & more");
+        assert_eq!(brave("if <strong>a</strong> < b then stop"), "if a < b then stop");
+        assert_eq!(brave("for i<n; <strong>i++</strong>"), "for i<n; i++");
+    }
 }

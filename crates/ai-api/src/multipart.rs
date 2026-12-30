@@ -193,4 +193,37 @@ mod tests {
             .is_err());
         assert!(parse(&Bytes::from_static(b"--b\r\nX: y\r\n\r\nv\r\n--b--"), "b").is_err(), "no name");
     }
+
+    fn file_part(disposition: &str) -> Result<Part, String> {
+        let body = format!("--b\r\nContent-Disposition: form-data; {disposition}\r\n\r\nRIFF\r\n--b--\r\n");
+        parse(&Bytes::from(body), "b").map(|mut parts| parts.remove(0))
+    }
+
+    #[test]
+    fn a_semicolon_in_a_quoted_file_name_is_part_of_it() {
+        for (disposition, want) in [
+            ("name=\"file\"; filename=\"Memo 2.m4a\"", "Memo 2.m4a"),
+            ("name=\"file\"; filename=\"Memo; 2.m4a\"", "Memo; 2.m4a"),
+            ("filename=\"Memo; name=x; 2.m4a\" ; name=\"file\"", "Memo; name=x; 2.m4a"),
+        ] {
+            let part = file_part(disposition).unwrap();
+            assert_eq!((part.name.as_str(), part.filename.as_deref()), ("file", Some(want)), "{disposition}");
+        }
+    }
+
+    /// Unquoted values, a quote inside a name as older curl writes it, and
+    /// a name that ends in a backslash.
+    #[test]
+    fn other_file_names_read_as_before() {
+        for (disposition, want) in [
+            ("name=file; filename=a.wav", "a.wav"),
+            ("name = \"file\" ;filename = \"a.wav\";", "a.wav"),
+            ("filename=\"a\\\"b.wav\"; name=\"file\"", "a\\\"b.wav"),
+            ("filename=\"a\\\"; name=\"file\"", "a\\"),
+            ("filename=\"\"; name=\"file\"", ""),
+        ] {
+            let part = file_part(disposition).unwrap();
+            assert_eq!((part.name.as_str(), part.filename.as_deref()), ("file", Some(want)), "{disposition}");
+        }
+    }
 }

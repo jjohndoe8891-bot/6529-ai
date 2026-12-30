@@ -889,6 +889,49 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_keeps_tokens_and_the_list_when_the_list_is_broken() {
+        check_recovery("broken", |path| std::fs::write(path, b"[").unwrap());
+    }
+
+    #[test]
+    fn a_restart_keeps_tokens_and_the_list_when_the_list_cannot_be_read() {
+        check_recovery("unreadable", |path| {
+            std::fs::remove_file(path).unwrap();
+            std::fs::create_dir(path).unwrap();
+        });
+    }
+
+    fn check_recovery(tag: &str, damage: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("ai-api-mcp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        let list = dir.join(FILE);
+        let good = serde_json::json!([
+            {"id": "aaaa0001", "name": "Kept", "url": "https://a.example/mcp", "keyed": true, "addedAt": 1}
+        ])
+        .to_string();
+        std::fs::write(&list, &good).unwrap();
+        let secret = Servers::secret_path(&dir, "aaaa0001");
+        std::fs::write(&secret, "{}").unwrap();
+        damage(&list);
+        let damaged = std::fs::read(&list).ok();
+        let again = Servers::load(Some(dir.clone()));
+        assert!(again.views().servers.is_empty());
+        assert!(secret.exists(), "the start deleted the server's token file");
+        assert!(again.save(vec![]).is_err(), "a change was kept over a list the service could not read");
+        assert_eq!(std::fs::read(&list).ok(), damaged);
+        if list.is_dir() {
+            std::fs::remove_dir(&list).unwrap();
+        }
+        std::fs::write(&list, &good).unwrap();
+        let repaired = Servers::load(Some(dir.clone()));
+        assert_eq!(repaired.views().servers.len(), 1);
+        repaired.remove("aaaa0001").unwrap();
+        assert!(!secret.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn addresses_and_names_are_checked() {
         assert!(check_url("https://mcp.example.com/mcp").is_ok());
         assert!(check_url("http://127.0.0.1:8080/mcp").is_ok());

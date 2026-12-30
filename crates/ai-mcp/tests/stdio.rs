@@ -1,7 +1,7 @@
 //! The client against servers that run as commands. The stand-in server
 //! is this test program itself, started again with `AI_MCP_FAKE` set,
 //! which makes `stand_in_server` speak MCP on standard input and output
-//! in one of seven ways. Lines libtest prints around it aren't JSON-RPC,
+//! in one of eight ways. Lines libtest prints around it aren't JSON-RPC,
 //! and the client skips them.
 
 use std::io::{BufRead, Write};
@@ -10,6 +10,7 @@ use std::time::Duration;
 use ai_mcp::client::{Client, ClientError, ClientInfo, Endpoint};
 use ai_mcp::{Era, MODERN_VERSION};
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -36,6 +37,15 @@ fn tool(name: &str) -> Value {
 #[test]
 fn stand_in_server() {
     let Ok(mode) = std::env::var("AI_MCP_FAKE") else { return };
+    if mode == "starts another" {
+        // As a launcher such as npx does: the server is a program of its
+        // own, on the launcher's standard input and output.
+        let mut server = std::process::Command::new(std::env::current_exe().unwrap());
+        server.args(std::env::args_os().skip(1)).env("AI_MCP_FAKE", "legacy");
+        std::process::exit(server.status().unwrap().code().unwrap_or(1));
+    }
+    // Open for as long as this process runs.
+    let _here = std::env::var("FAKE_PRESENCE").ok().map(|a| std::net::TcpStream::connect(a).unwrap());
     eprintln!("stand-in server starting as {mode}");
     // libtest has printed "test stand_in_server ... " with no newline;
     // ending that line keeps the first answer on a line of its own.
@@ -225,6 +235,29 @@ async fn a_list_of_thousands_of_bad_tools_keeps_a_sample_of_the_reasons() {
     assert!(list.tools.is_empty());
     assert_eq!(list.skipped.len(), ai_mcp::client::MAX_SKIPPED + 1, "{:?}", list.skipped.last());
     assert_eq!(list.skipped.last().unwrap(), "1981 more left out");
+}
+
+/// Connects to a server started as `mode`, drops the client, and waits
+/// for the server's process to end.
+async fn ends_with_its_client(mode: &str) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = l.local_addr().unwrap().to_string();
+    let c = Client::connect(with_env(mode, &[("FAKE_PRESENCE", &address)]), info(), WAIT).await.unwrap();
+    let (mut presence, _) = l.accept().await.unwrap();
+    assert_eq!(c.list_tools(WAIT).await.unwrap().tools.len(), 2);
+    drop(c);
+    let ended = tokio::time::timeout(Duration::from_secs(5), presence.read(&mut [0u8; 1])).await;
+    assert!(ended.is_ok(), "the server still runs 5 seconds after its client was dropped");
+}
+
+#[tokio::test]
+async fn a_server_ends_when_its_client_is_dropped() {
+    ends_with_its_client("legacy").await;
+}
+
+#[tokio::test]
+async fn a_server_that_a_launcher_started_ends_when_its_client_is_dropped() {
+    ends_with_its_client("starts another").await;
 }
 
 #[tokio::test]

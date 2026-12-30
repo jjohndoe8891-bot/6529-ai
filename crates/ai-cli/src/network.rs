@@ -204,6 +204,21 @@ mod tests {
     }
 
     #[test]
+    fn serving_turned_off_in_the_page_points_to_the_page_and_not_the_config() {
+        let mut v = json!({"enabled": true,
+            "status": {"network": "lab", "serving": {"state": "off", "account": null, "models": []}},
+            "choice": {"use": true, "serve": false, "fromPage": true, "offer": ["qwen3-4b"]}});
+        let t = text(&v);
+        assert!(!t.contains("names no model"), "{t}");
+        assert!(t.contains("\nserving nothing: turn it on in the page, under Provider, Start\n"), "{t}");
+        // The config decides, and offers nothing.
+        for choice in [json!({"use": true, "serve": false, "fromPage": false, "offer": null}), json!(null)] {
+            v["choice"] = choice;
+            assert!(text(&v).contains("\nserving nothing: [network] offer names no model\n"), "{}", text(&v));
+        }
+    }
+
+    #[test]
     fn the_listed_providers_show_their_state() {
         let v = json!({"enabled": true, "status": {
             "network": "lab", "tag": "0a1b2c3d", "peerId": "12D3KooWPeer", "listening": [], "announce": [],
