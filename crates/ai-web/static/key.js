@@ -68,6 +68,7 @@ function removeKey() {
   setKeyState(calm());
   events.dispatchEvent(new Event("key"));
   flash(tr("The key was removed from this browser."));
+  loadModels(true);
 }
 
 /** The pill's state once the models answered. */
@@ -141,11 +142,13 @@ async function signOut() {
 }
 
 /** Reads the server's models for the saved key or the session. */
-export async function loadModels() {
+export async function loadModels(keepNotice = false) {
+  const key = state.key;
   setKeyState(state.key ? "checking" : calm());
   try {
     const response = await api("/v1/models");
     const body = asObject(await response.json());
+    if (key !== state.key) return;
     const list = Array.isArray(body.data) ? body.data : [];
     state.models = list
       .map(asObject)
@@ -153,8 +156,9 @@ export async function loadModels() {
       .map((m) => ({ id: String(m.id), kind: modelKind(m), vision: readsImages(m), network: onNetwork(m), upstream: upstreamOf(m), retired: retiredOf(m), tools: callsTools(m), noPrompt: takesNoPrompt(m), context: typeof m.context_length === "number" ? m.context_length : undefined }));
     state.modelsLoaded = true;
     setKeyState(calm());
-    hideFlash();
+    if (!keepNotice) hideFlash();
   } catch (err) {
+    if (key !== state.key) return;
     state.models = [];
     state.modelsLoaded = false;
     if (err instanceof ApiError && err.status === 403) setKeyState("refused");

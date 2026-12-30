@@ -239,6 +239,13 @@ fn service_runs(p: &Platform, t: &dyn Tools, pid: u32) -> bool {
         .any(|f| f.first().is_some_and(|n| n.eq_ignore_ascii_case("6529-ai.exe")) && f.get(1) == Some(&pid.to_string()))
 }
 
+/// macOS: whether launchd still holds the job, running or not. It starts
+/// a held job again after a crash, so only a job it let go is stopped.
+fn held(p: &Platform, t: &dyn Tools) -> bool {
+    let Platform::Mac { uid, .. } = p else { return false };
+    t.run(Path::new(LAUNCHCTL), &["print", &format!("gui/{uid}/{MAC_LABEL}")]).ok()
+}
+
 /// What to tell someone on Linux.
 fn linux_refusal(verb: &str) -> String {
     format!(
@@ -258,7 +265,7 @@ pub fn stop(p: &Platform, t: &dyn Tools, pid: Option<u32>) -> Result<String, Str
     let alive = pid.filter(|n| service_runs(p, t, *n));
     match managed(p, t) {
         Managed::Missing => return Err(missing_words(p)),
-        Managed::Stopped if alive.is_none() => return Ok("6529 AI is stopped already.\n".into()),
+        Managed::Stopped if alive.is_none() && !held(p, t) => return Ok("6529 AI is stopped already.\n".into()),
         _ => {}
     }
     match p {
@@ -292,9 +299,7 @@ pub fn stop(p: &Platform, t: &dyn Tools, pid: Option<u32>) -> Result<String, Str
         let ended = match p {
             // Booted out: launchd no longer knows the job. Until then it may
             // list it as not running while it lets it go.
-            Platform::Mac { uid, .. } => {
-                !t.run(Path::new(LAUNCHCTL), &["print", &format!("gui/{uid}/{MAC_LABEL}")]).ok()
-            }
+            Platform::Mac { .. } => !held(p, t),
             _ => alive.is_none_or(|n| !service_runs(p, t, n)),
         };
         match managed(p, t) {
@@ -419,6 +424,20 @@ impl Found {
             Managed::Unknown(e) => (State::Unknown, Some(e)),
         };
         Found { state, models: Vec::new(), update: None, detail }
+    }
+
+    /// For a service that didn't answer. On Linux the service runs as an
+    /// account of its own, so when you can't read `data` we can't tell
+    /// whether it is starting. On a Mac and Windows it runs as you, and
+    /// makes the folder at its first start.
+    pub fn unanswered(m: Managed, p: &Platform, data: &Path) -> Found {
+        match std::fs::read_dir(data) {
+            Err(e) if *p == Platform::Linux && m == Managed::Running => Found::from_managed(Managed::Unknown(format!(
+                "systemd runs it, and you can't read its data in {}: {e}. Run sudo -u ai6529 6529-ai-cli --data /var/lib/6529-ai service",
+                data.display()
+            ))),
+            _ => Found::from_managed(m),
+        }
     }
 
     /// From a service that answers: its `/v1/models` and `/ai/v1/update`.
@@ -666,11 +685,28 @@ mod tests {
 
     #[test]
     fn stop_of_a_stopped_or_missing_service_runs_nothing_more() {
-        let s = Stand::new(vec![("launchctl print", code(0, LOADED_IDLE))]);
+        let mut s = Stand::new(vec![("launchctl print", code(113, "")), ("launchctl print", code(113, ""))]);
+        s.files.push(PathBuf::from("/Users/a/Library/LaunchAgents/io.6529.ai.plist"));
         assert_eq!(stop(&mac(), &s, None).unwrap(), "6529 AI is stopped already.\n");
-        assert_eq!(s.ran().len(), 1);
+        assert!(s.ran().iter().all(|l| l.starts_with("launchctl print")), "{:?}", s.ran());
         let s = Stand::new(vec![("launchctl print", code(113, ""))]);
         assert!(stop(&mac(), &s, None).unwrap_err().contains("Open 6529 AI from Applications"));
+    }
+
+    #[test]
+    fn stop_on_a_mac_boots_out_a_service_launchd_would_start_again() {
+        let crashed =
+            "gui/501/io.6529.ai = {\n\tactive count = 0\n\tstate = spawn scheduled\n\tlast exit code = 1\n}\n";
+        for print in [crashed, LOADED_IDLE] {
+            let s = Stand::new(vec![
+                ("launchctl print", code(0, print)),
+                ("launchctl print", code(0, print)),
+                ("launchctl bootout gui/501/io.6529.ai", code(0, "")),
+                ("launchctl print", code(113, "")),
+                ("launchctl print", code(113, "")),
+            ]);
+            assert_eq!(stop(&mac(), &s, None).unwrap(), "Stopped 6529 AI.\n", "it ran {:?}", s.ran());
+        }
     }
 
     const SERVICE_ROW: &str = "\"6529-ai.exe\",\"7316\",\"Services\",\"0\",\"60,512 K\"\r\n";

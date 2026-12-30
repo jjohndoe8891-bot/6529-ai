@@ -143,14 +143,14 @@ struct Held {
 
 /// The chats' sessions.
 pub struct Runs {
-    held: Mutex<HashMap<String, Held>>,
+    held: Arc<Mutex<HashMap<String, Held>>>,
     reaper: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     idle: std::sync::Mutex<Duration>,
 }
 
 impl Default for Runs {
     fn default() -> Self {
-        Runs { held: Mutex::default(), reaper: std::sync::Mutex::default(), idle: std::sync::Mutex::new(IDLE_STOP) }
+        Runs { held: Arc::default(), reaper: std::sync::Mutex::default(), idle: std::sync::Mutex::new(IDLE_STOP) }
     }
 }
 
@@ -263,7 +263,7 @@ impl Runs {
         id: &SessionId,
         hosts: &[String],
     ) -> Result<(SessionId, String), RunError> {
-        let mut held = self.held.lock().await;
+        let mut held = self.held.clone().lock_owned().await;
         if let Some(h) = held.get_mut(chat) {
             // A run starting now isn't idle, however long it takes.
             h.last = Instant::now();
@@ -290,23 +290,31 @@ impl Runs {
             sleep: None,
             gpu: None,
         };
-        let egress = offers.egress();
-        let view = match offers.start_local(host, create.clone(), None, None).await {
-            Ok(v) => v,
-            // A session left from before, under the same ID: end it, and start afresh.
-            Err(HostFail::Host(ai_host::HostError::WrongState { .. })) | Err(HostFail::Invalid(_))
-                if host.has(id.as_str()) =>
-            {
-                let _ = host.stop(id, egress.as_deref()).await;
-                offers.start_local(host, create, None, None).await.map_err(RunError::Host)?
-            }
-            Err(e) => return Err(RunError::Host(e)),
-        };
-        log::info!("tools: session {} started for a chat's runs, image {}", view.id, image.name);
-        held.insert(chat.to_string(), Held { id: view.id.clone(), image: image.name.clone(), last: Instant::now() });
-        drop(held);
-        self.reap(offers.clone());
-        Ok((view.id, image.name))
+        // The session is made to its end even when the caller leaves, so it
+        // is noted here in the same task: only a noted one is ever stopped.
+        let (me, offers, host, chat, id) = (self.clone(), offers.clone(), host.clone(), chat.to_string(), id.clone());
+        let made = tokio::spawn(async move {
+            let egress = offers.egress();
+            let view = match offers.start_local(&host, create.clone(), None, None).await {
+                Ok(v) => v,
+                // A session left from before, under the same ID: end it, and start afresh.
+                Err(HostFail::Host(ai_host::HostError::WrongState { .. })) | Err(HostFail::Invalid(_))
+                    if host.has(id.as_str()) =>
+                {
+                    let _ = host.stop(&id, egress.as_deref()).await;
+                    offers.start_local(&host, create, None, None).await.map_err(RunError::Host)?
+                }
+                Err(e) => return Err(RunError::Host(e)),
+            };
+            log::info!("tools: session {} started for a chat's runs, image {}", view.id, image.name);
+            held.insert(chat, Held { id: view.id.clone(), image: image.name.clone(), last: Instant::now() });
+            drop(held);
+            me.reap(offers);
+            Ok((view.id, image.name))
+        });
+        made.await.unwrap_or_else(|_| {
+            Err(RunError::Host(HostFail::Unavailable("Session setup stopped. Check the session list.".into())))
+        })
     }
 
     /// Ends a chat's session, when it has one. Whether it had one.

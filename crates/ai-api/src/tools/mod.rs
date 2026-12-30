@@ -319,9 +319,13 @@ impl Tools {
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))?;
         let mut next = before.clone();
         next.search_provider = Some(body.provider);
-        if let Err(e) = save_settings(&dir, &next) {
-            let _ = std::fs::remove_file(search::key_path(&dir, body.provider));
-            return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e));
+        // A new key for the same provider changes no setting. Its file took
+        // the old key's place, so nothing may remove it.
+        if next != before {
+            if let Err(e) = save_settings(&dir, &next) {
+                let _ = std::fs::remove_file(search::key_path(&dir, body.provider));
+                return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e));
+            }
         }
         if let Some(old) = before.search_provider.filter(|p| *p != body.provider) {
             let _ = std::fs::remove_file(search::key_path(&dir, old));

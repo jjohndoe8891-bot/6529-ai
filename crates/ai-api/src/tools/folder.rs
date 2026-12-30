@@ -170,8 +170,15 @@ pub fn parts(path: &str, root_ok: bool) -> Result<Vec<String>, FolderError> {
     if trimmed.starts_with('/') || trimmed.starts_with('\\') || Path::new(trimmed).is_absolute() {
         return invalid("is absolute; give it relative to the chat's folder, such as notes/todo.txt");
     }
+    // A name's own spaces stay: the call is for the file `list` gave. On
+    // Windows a name ends in none.
+    let given = match trimmed {
+        "" => "",
+        _ if cfg!(windows) => path.trim_end(),
+        _ => path,
+    };
     let mut out = Vec::new();
-    for name in trimmed.split(['/', '\\']) {
+    for name in given.split(['/', '\\']) {
         match name {
             "" | "." => continue,
             ".." => return invalid("leads out of the chat's folder with .."),
@@ -926,5 +933,42 @@ mod tests {
         assert_eq!(mode(&root.join("day1")), 0o2770);
         assert_eq!(mode(&root.join("day1/plan.txt")), 0o660);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `list` gives a name with its spaces, so a call with that name means
+    /// that file, not the one whose name lacks them.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_starts_or_ends_with_a_space_is_that_file() {
+        let root = temp_dir("spaces");
+        let folder = picked(&root);
+        for (name, text) in [("a", "plain"), ("a ", "after"), (" a", "before")] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let listed: Vec<String> =
+            list(&folder, "", None).unwrap().entries.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(listed, [" a", "a", "a "]);
+        assert_eq!(read(&folder, "a", 0, None).unwrap().text.as_deref(), Some("plain"));
+
+        let texts = [" a", "a "].map(|n| peek(&folder, n, None).unwrap().text.unwrap());
+        write(&folder, " a", "changed", None).unwrap();
+        delete(&folder, "a ", None).unwrap();
+        let left: Vec<(String, String)> =
+            names_in(&root).into_iter().map(|n| (n.clone(), std::fs::read_to_string(root.join(n)).unwrap())).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(left, [(" a".into(), "changed".into()), ("a".to_string(), "plain".to_string())]);
+        assert_eq!(texts, ["before", "after"]);
+    }
+
+    #[test]
+    fn spaces_alone_are_the_folder_and_never_hide_an_absolute_path() {
+        assert_eq!(parts("  ", true).unwrap(), Vec::<String>::new());
+        for path in [" /etc/passwd", " \\Windows"] {
+            assert!(
+                matches!(parts(path, false), Err(FolderError::Invalid(m)) if m.contains("is absolute")),
+                "{path:?}"
+            );
+        }
+        assert_eq!(parts("notes/my list.txt", false).unwrap(), ["notes", "my list.txt"]);
     }
 }

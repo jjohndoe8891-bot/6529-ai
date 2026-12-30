@@ -354,7 +354,20 @@ struct Pipes {
     stderr: Arc<Mutex<Tail>>,
     /// True once the server's standard error has ended.
     stderr_done: tokio::sync::watch::Receiver<bool>,
+    /// The tasks that read its output. They hold its pipes.
+    reading: Vec<tokio::task::AbortHandle>,
     _child: Child,
+}
+
+/// `kill_on_drop` ends only the program we started. Closing the pipes
+/// tells a server that program started, as `npx` does, that its client
+/// has gone.
+impl Drop for Pipes {
+    fn drop(&mut self) {
+        for task in &self.reading {
+            task.abort();
+        }
+    }
 }
 
 /// The last [`STDERR_TAIL`] bytes of a command's standard error, and
@@ -470,9 +483,10 @@ impl Pipes {
         let alive = Arc::new(AtomicBool::new(true));
         let tail: Arc<Mutex<Tail>> = Arc::default();
         let (done_tx, stderr_done) = tokio::sync::watch::channel(stderr.is_none());
+        let mut reading = Vec::new();
         if let Some(mut err) = stderr {
             let tail = tail.clone();
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 // Read as it comes, so a line with no end can't grow past the tail.
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = err.read(&mut buf).await {
@@ -483,9 +497,11 @@ impl Pipes {
                 }
                 let _ = done_tx.send(true);
             });
+            reading.push(task.abort_handle());
         }
-        tokio::spawn(read_stdout(stdout, stdin.clone(), pending.clone(), alive.clone()));
-        Ok(Pipes { stdin, pending, alive, stderr: tail, stderr_done, _child: child })
+        let task = tokio::spawn(read_stdout(stdout, stdin.clone(), pending.clone(), alive.clone()));
+        reading.push(task.abort_handle());
+        Ok(Pipes { stdin, pending, alive, stderr: tail, stderr_done, reading, _child: child })
     }
 
     /// Why the server can't answer: its process ended, with the last

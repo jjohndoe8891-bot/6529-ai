@@ -200,7 +200,7 @@ function fromOther(redraw) {
   }));
   const copy = el("button", { type: "button", className: "btn btn-sm btn-ghost" }, icon("copy", ""), el("span", { textContent: tr("Copy the join code") }));
   copy.addEventListener("click", () => { if (X.code) copyText(X.code, copy); });
-  return el("details", { className: "ways mt16" }, el("summary", { textContent: tr("Linked on another computer?") }),
+  return el("details", { className: "ways mt16", open: !!(X.code || X.err) }, el("summary", { textContent: tr("Linked on another computer?") }),
     el("div", { className: "mt8" },
       el("p", { className: "small", textContent: tr("Paste the account's address to see this computer's join code. On the other computer, choose Add a computer and paste it.") }),
       el("div", { className: "input mt8" }, inp),

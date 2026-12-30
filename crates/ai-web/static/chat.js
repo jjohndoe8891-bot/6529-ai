@@ -54,6 +54,7 @@ const chats = {
   streaming: null,
   /** Data URLs of the images the next message carries. @type {string[]} */
   attachments: [],
+  pendingImages: 0,
   /** The call waiting for the person's yes or no. @type {{ runId: string, resolve: (said: "allow" | "refuse" | "stop") => void } | null} */
   asking: null,
 };
@@ -111,19 +112,22 @@ function saveChats() {
   writeStored(STORE_CURRENT, chats.currentId);
   // Browser storage holds a few megabytes. When it is full, the oldest
   // pictures go first so the text of every chat is kept.
-  let dropped = false;
-  while (!writeStored(STORE_CHATS, chats.list)) {
-    if (!dropOldestImage()) {
+  if (writeStored(STORE_CHATS, chats.list)) return;
+  // Trim only the saved copy: the live messages still feed the model.
+  const snapshot = chats.list.map(chat => ({ ...chat, messages: chat.messages.map(msg =>
+    msg.images ? { ...msg, images: [...msg.images] } : msg) }));
+  do {
+    if (!dropOldestImage(snapshot)) {
       flash(tr("Browser storage is full, so the latest changes were not saved."), { bad: true });
       return;
     }
-    dropped = true;
-  }
-  if (dropped) flash(tr("Browser storage is full, so some older images were removed from saved chats."));
+  } while (!writeStored(STORE_CHATS, snapshot));
+  flash(tr("Browser storage is full, so some images were left out of saved chats."));
 }
 
-function dropOldestImage() {
-  const oldestFirst = [...chats.list].sort((a, b) => a.updated - b.updated);
+/** @param {Chat[]} snapshot */
+function dropOldestImage(snapshot) {
+  const oldestFirst = [...snapshot].sort((a, b) => a.updated - b.updated);
   for (const chat of oldestFirst) {
     for (const msg of chat.messages) {
       if (msg.images && msg.images.length) {
@@ -140,6 +144,7 @@ function dropOldestImage() {
 function selectChat(id) {
   chats.currentId = id;
   chats.attachments = [];
+  chats.pendingImages = 0;
   writeStored(STORE_CURRENT, id);
   renderChat();
 }
@@ -607,7 +612,7 @@ function renderComposer() {
   const send = $("#send", HTMLButtonElement);
   send.hidden = here;
   $("#stop", HTMLButtonElement).hidden = !here;
-  send.disabled = !!chats.streaming;
+  send.disabled = !!chats.streaming || chats.pendingImages > 0;
   send.title = chats.streaming && !here ? tr("Another chat is still answering.") : "";
 }
 
@@ -655,7 +660,7 @@ export function apiMessages(chat, reply, withTools = false) {
 /** @param {SubmitEvent} event */
 function sendMessage(event) {
   event.preventDefault();
-  if (chats.streaming) return;
+  if (chats.streaming || chats.pendingImages) return;
   const input = $("#message-input", HTMLTextAreaElement);
   const text = input.value.trim();
   if (!text && !chats.attachments.length) return;
@@ -792,6 +797,12 @@ async function answerWith(chat, reply) {
     chat.updated = Date.now();
     saveChats();
     if (chat.id === chats.currentId) renderMessages();
+    else {
+      // Retry and Go on were hidden while any chat was streaming.
+      const visible = currentChat();
+      const last = visible.messages.at(-1);
+      if (last?.role === "assistant") showReply(visible, last);
+    }
     renderComposer();
   }
 }
@@ -943,13 +954,22 @@ async function addImages(files) {
     flash(tr("Only images can be attached."));
     return;
   }
+  // A chat switch replaces the draft and resets its pending count.
+  const draft = chats.attachments;
+  chats.pendingImages++;
+  renderComposer();
   for (const file of images) {
     try {
-      chats.attachments.push(await imageToDataUrl(file));
+      const image = await imageToDataUrl(file);
+      if (draft !== chats.attachments) return;
+      draft.push(image);
     } catch {
+      if (draft !== chats.attachments) return;
       flash(tr("That image could not be read."), { bad: true });
     }
   }
+  chats.pendingImages--;
+  renderComposer();
   renderAttachments();
   $("#message-input", HTMLTextAreaElement).focus();
 }
@@ -1055,6 +1075,18 @@ function closeSidebar() {
 
 export function startChat() {
   loadChats();
+  // Save the last delta on navigation. A cached page may resume the stream,
+  // so only the stored copy should offer Try again.
+  window.addEventListener("pagehide", () => {
+    const live = chats.streaming;
+    if (!live) return;
+    const chat = chats.list.find(c => c.id === live.chatId);
+    const reply = chat?.messages.find(m => m.id === live.messageId);
+    if (!reply || reply.runs?.length) return;
+    const stopped = reply.stopped;
+    reply.stopped = true;
+    try { saveChats(); } finally { reply.stopped = stopped; }
+  });
   $("#new-chat", HTMLButtonElement).prepend(icon("plus", ""));
   $("#sidebar-toggle", HTMLButtonElement).append(icon("chat", ""));
   $("#attach", HTMLButtonElement).append(icon("clip", ""));

@@ -304,7 +304,8 @@ function renderInline(text) {
   s = s.replace(/(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/g, (_, _ticks, code) => keep(`<code>${escapeHtml(code)}</code>`));
   s = escapeHtml(s);
   // The text is escaped by now, so a URL can't hold a raw quote or angle bracket.
-  s = s.replace(/\[([^\]\n]+)\]\(\s*([^\s)]+)(?:\s+&quot;[^\n]*?&quot;)?\s*\)/g, (whole, label, url) => {
+  // Allow paired parentheses in destinations, including a nested pair.
+  s = s.replace(/\[([^\]\n]+)\]\(\s*((?:[^\s()]|\((?:[^\s()]|\([^\s()]*\))*\))+)(?:\s+&quot;[^\n]*?&quot;)?\s*\)/g, (whole, label, url) => {
     const href = safeHref(url);
     return href ? keep(link(href, emphasis(label))) : whole;
   });
@@ -318,8 +319,17 @@ function renderInline(text) {
     }
     const punct = /[.,:!?)\]]+$/.exec(url);
     if (punct) {
-      tail = punct[0] + tail;
-      url = url.slice(0, -punct[0].length);
+      let depth = 0;
+      let end = punct.index;
+      for (let i = 0; i < url.length; i++) {
+        if (url[i] === "(") depth++;
+        if (url[i] === ")" && depth) {
+          depth--;
+          end = Math.max(end, i + 1);
+        }
+      }
+      tail = url.slice(end) + tail;
+      url = url.slice(0, end);
     }
     return safeHref(url) ? keep(link(url, url)) + tail : found;
   });
@@ -340,6 +350,22 @@ function emphasis(s) {
     .replace(/(^|[^\w])_(?=[^\s_])([\s\S]*?[^\s_])_(?!\w)/g, "$1<em>$2</em>");
 }
 
+/** Mask examples without changing indices into the original reply.
+ * @param {string} content */
+function markerText(content) {
+  if (!/[`~"']/.test(content)) return content;
+  let fence = "";
+  return content.split("\n").map(line => {
+    const marker = FENCE.exec(line)?.[2];
+    if (fence || marker) {
+      if (!fence) fence = marker || "";
+      else if (line.trim().startsWith(fence) && line.trim() === marker) fence = "";
+      return " ".repeat(line.length);
+    }
+    return line.replace(/(`+)([^`]|[^`].*?[^`])\1(?!`)|(["'])<[^<>\s]+>\3/g, s => " ".repeat(s.length));
+  }).join("\n");
+}
+
 /**
  * A reply split into the model's thinking and its answer. Some models write
  * their reasoning inside <think> tags in the reply itself. Some chat
@@ -349,8 +375,9 @@ function emphasis(s) {
  */
 export function splitThinking(text) {
   const content = String(text);
-  const open = content.indexOf("<think>");
-  const close = content.indexOf("</think>");
+  const markers = content.includes("think>") ? markerText(content) : content;
+  const open = markers.indexOf("<think>");
+  const close = markers.indexOf("</think>");
   if (open !== -1 && content.slice(0, open).trim() === "") {
     if (close === -1) return { thinking: content.slice(open + 7), answer: "", finished: false };
     return { thinking: content.slice(open + 7, close), answer: content.slice(close + 8), finished: true };
@@ -415,9 +442,10 @@ function readCall(body) {
  */
 export function splitToolCalls(text) {
   const content = String(text);
+  const markers = TOOL_MARKS.some(([open]) => content.includes(open)) ? markerText(content) : content;
   let at = -1;
   for (const [open] of TOOL_MARKS) {
-    const i = content.indexOf(open);
+    const i = markers.indexOf(open);
     if (i !== -1 && (at === -1 || i < at)) at = i;
   }
   if (at === -1) return { text: content, raw: "", calls: [] };

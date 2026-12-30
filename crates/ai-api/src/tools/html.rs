@@ -11,6 +11,13 @@
 const SKIPPED: [&str; 11] =
     ["script", "style", "noscript", "template", "svg", "math", "iframe", "object", "canvas", "select", "head"];
 
+/// Elements whose start tag may stand in the head. Any other one ends a
+/// head left open.
+const IN_HEAD: [&str; 13] = [
+    "html", "head", "title", "meta", "link", "base", "basefont", "bgsound", "style", "script", "noscript", "noframes",
+    "template",
+];
+
 /// Elements that start and end a line of their own.
 const BLOCKS: [&str; 34] = [
     "p",
@@ -80,8 +87,12 @@ pub fn to_text(html: &str, base: Option<&reqwest::Url>) -> PageText {
         } else if rest.starts_with("<!") || rest.starts_with("<?") {
             i += rest.find('>').map_or(rest.len(), |e| e + 1);
         } else {
-            let end = tag_end(rest);
-            r.tag(&rest[1..end.saturating_sub(1).max(1)], base);
+            let Some(end) = tag_end(rest) else {
+                // The page ends inside this tag, so there is no tag here.
+                text_from = html.len();
+                break;
+            };
+            r.tag(&rest[1..end - 1], base);
             i += end;
             // A skipped element's content runs to its own end tag, whatever
             // it holds: a script's "<" and ">" are not tags.
@@ -114,19 +125,30 @@ fn find_close(s: &str, name: &str) -> usize {
 }
 
 /// Where the tag at the start of `s` ends, after its `>`, skipping a `>`
-/// inside a quoted attribute.
-fn tag_end(s: &str) -> usize {
-    let mut quote: Option<u8> = None;
-    for (i, &b) in s.as_bytes().iter().enumerate().skip(1) {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return i + 1,
-            None => {}
-        }
+/// inside a quoted attribute. A quote opens a value only right after the
+/// `=`, as in [`attr`]: any other one is a character like the rest.
+fn tag_end(s: &str) -> Option<usize> {
+    enum At {
+        Names,
+        Equals,
+        Unquoted,
+        Quoted(u8),
     }
-    s.len()
+    let mut at = At::Names;
+    for (i, &b) in s.as_bytes().iter().enumerate().skip(1) {
+        at = match (at, b) {
+            (At::Quoted(q), b) if b == q => At::Names,
+            (At::Quoted(q), _) => At::Quoted(q),
+            (_, b'>') => return Some(i + 1),
+            (At::Equals, b'"' | b'\'') => At::Quoted(b),
+            (At::Equals, b) if b.is_ascii_whitespace() => At::Equals,
+            (At::Names, b'=') => At::Equals,
+            (At::Unquoted, b) if b.is_ascii_whitespace() => At::Names,
+            (At::Names, _) => At::Names,
+            (At::Equals | At::Unquoted, _) => At::Unquoted,
+        };
+    }
+    None
 }
 
 struct Reader {
@@ -150,6 +172,9 @@ impl Reader {
         if self.in_title {
             self.title.get_or_insert_with(String::new).push_str(raw);
             return;
+        }
+        if self.in_head() && !raw.trim().is_empty() {
+            self.skip.retain(|n| n != "head");
         }
         if !self.skip.is_empty() {
             return;
@@ -176,8 +201,8 @@ impl Reader {
         let name_end = inner.find(|c: char| c.is_whitespace() || c == '/' || c == '>').unwrap_or(inner.len());
         let name = inner[..name_end].to_ascii_lowercase();
         let attrs = &inner[name_end..];
-        if name == "body" {
-            // A page may leave out </head>.
+        if self.in_head() && !closing && !IN_HEAD.contains(&name.as_str()) {
+            // A page may leave out </head>, and <body> too.
             self.skip.retain(|n| n != "head");
         }
         if name == "title" {
@@ -232,12 +257,21 @@ impl Reader {
         }
     }
 
+    /// Whether the head is open, with nothing skipped open in it.
+    fn in_head(&self) -> bool {
+        self.skip.last().is_some_and(|n| n == "head")
+    }
+
     fn line(&mut self) {
         while self.out.ends_with(' ') {
             self.out.pop();
         }
         if !self.out.is_empty() && !self.out.ends_with('\n') {
             self.out.push('\n');
+        }
+        // The spaces that went can be ones the open link's text starts after.
+        if let Some((_, from)) = &mut self.link {
+            *from = (*from).min(self.out.len());
         }
     }
 
@@ -294,7 +328,7 @@ fn attr(attrs: &str, want: &str) -> Option<String> {
             }
         }
         if name == want {
-            return Some(decode(&value));
+            return Some(decode_in(&value, true));
         }
         if name.is_empty() {
             i += 1;
@@ -343,6 +377,12 @@ fn tidy(s: &str) -> String {
 
 /// HTML's character references: numbers, and the names pages use most.
 pub fn decode(s: &str) -> String {
+    decode_in(s, false)
+}
+
+/// As [`decode`]. In an attribute, a name with no `;` before a `=` stays
+/// as it is: `&reg=` in a link is a query's next field.
+fn decode_in(s: &str, attribute: bool) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -356,8 +396,9 @@ pub fn decode(s: &str) -> String {
             Some(e) => (&rest[1..e], e + usize::from(rest[e..].starts_with(';'))),
             None => (&rest[1..], rest.len()),
         };
+        let field = attribute && !name.starts_with('#') && rest[len..].starts_with('=') && !rest[..len].ends_with(';');
         match entity(name) {
-            Some(c) if !name.is_empty() => {
+            Some(c) if !name.is_empty() && !field => {
                 out.push(c);
                 rest = &rest[len..];
             }
@@ -465,5 +506,103 @@ mod tests {
             "<b> \"q\" 's' &unknown; & alone &#0;"
         );
         assert_eq!(decode("AT&T"), "AT&T");
+    }
+
+    /// A page cut off inside a tag, whatever character comes last. The HTML
+    /// standard drops the unfinished tag.
+    #[test]
+    fn a_tag_the_page_ends_inside_is_dropped() {
+        assert_eq!(text("<p>a</p><b e"), "a");
+        for end in ["<b é", "<a href=\"/caf\u{fffd}", "</日", "<日", "<img alt=\"a red döör\""] {
+            let got = std::panic::catch_unwind(|| text(&format!("<p>a</p>{end}")));
+            let want = if end == "<日" { "a\n<日" } else { "a" };
+            assert_eq!(got.ok().as_deref(), Some(want), "{end:?}");
+        }
+    }
+
+    /// A quote opens a value only right after an attribute's "=". One
+    /// anywhere else in a tag is part of a name or of an unquoted value.
+    #[test]
+    fn a_stray_quote_in_a_tag_leaves_the_rest_of_the_page() {
+        for tag in [
+            "<a title=Bobs href=x>",
+            "<a title=Bob's href=x>",
+            "<a href=\"x\"\">",
+            "<a href=x title=5\">",
+            "<a ' href=x>",
+        ] {
+            assert_eq!(
+                text(&format!("<p>{tag}y</a></p><p>It's the rest.</p>")),
+                "[y](https://example.com/docs/x)\nIt's the rest.",
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_value_may_hold_any_other_character() {
+        for tag in
+            ["<a title=\"a > b's\" href=x>", "<a title = 'a > \"b\"' href=x>", "<a title=\"\" href=\"x\"class='>'>"]
+        {
+            assert_eq!(text(&format!("{tag}y</a> z")), "[y](https://example.com/docs/x) z", "{tag}");
+        }
+        assert_eq!(text("<a title=\"a > b href=x>y</a><p>never closed"), "");
+    }
+
+    #[test]
+    fn a_link_around_a_block_after_spaces_in_pre_keeps_its_whole_text() {
+        let page = |lead: &str, inner: &str| {
+            text(&format!("<pre>{lead}<a href=\"https://x.example/\"><p>{inner}</p></a></pre>"))
+        };
+        assert_eq!(page("a ", "日本"), "a\n[日本](https://x.example/)");
+        assert_eq!(page("a   ", "abcd"), "a\n[abcd](https://x.example/)");
+        assert_eq!(page("a   ", "日本"), "a\n[日本](https://x.example/)");
+    }
+
+    /// In an attribute, a name followed by "=" with no ";" is a query's
+    /// next field, not a character.
+    #[test]
+    fn a_links_query_keeps_fields_named_like_characters() {
+        let link = |href: &str| text(&format!("<a href=\"{href}\">x</a>"));
+        assert_eq!(link("/s?q=1&amp;reg=us"), "[x](https://example.com/s?q=1&reg=us)");
+        for name in ["reg", "copy", "times", "pound", "lt", "amp", "euro"] {
+            assert_eq!(link(&format!("/s?q=1&{name}=us")), format!("[x](https://example.com/s?q=1&{name}=us)"));
+        }
+    }
+
+    #[test]
+    fn characters_in_attributes_still_decode() {
+        let alt = |alt: &str| text(&format!("<p><img alt=\"{alt}\"></p>"));
+        assert_eq!(alt("&copy; 2026 A&amp;B &#174;= &reg;= &times"), "[image: © 2026 A&B ®= ®= ×]");
+        // Text isn't an attribute: a browser decodes it there.
+        assert_eq!(text("<p>&copy=2026</p>"), "©=2026");
+    }
+
+    /// `</head>` and `<body>` may both be left out. The head ends at the
+    /// first tag or text that can't be in it.
+    #[test]
+    fn a_head_with_neither_its_end_nor_a_body_ends_at_the_first_content() {
+        let page = |rest: &str| {
+            let p = to_text(&format!("<html><head><meta charset=utf-8><title>T</title>{rest}"), None);
+            (p.title, p.text)
+        };
+        let want = (Some("T".to_string()), "One\nTwo".to_string());
+        assert_eq!(page("</head><body><p>One</p><p>Two</p>"), want);
+        assert_eq!(page("<body><p>One</p><p>Two</p>"), want);
+        assert_eq!(page("</head><p>One</p><p>Two</p>"), want);
+        assert_eq!(page("<p>One</p><p>Two</p>"), want);
+        assert_eq!(page("\n<style>p{}</style>\nOne<p>Two</p>"), want);
+        assert_eq!(page("<svg><text>drawn</text></svg><p>One</p><p>Two</p>"), want);
+    }
+
+    #[test]
+    fn what_belongs_in_a_head_does_not_end_it() {
+        let page = to_text(
+            "<head>\n <!-- note --><base href=x><link rel=a><meta name=b><style>p{}</style><script>s()</script>\
+             <noscript><p>no script</p></noscript><template><p>later</p></template></p>\n<title>T</title>\n</head><p>b</p>",
+            None,
+        );
+        assert_eq!((page.title.as_deref(), page.text.as_str()), (Some("T"), "b"));
+        assert_eq!(text("<head><head><body>b"), "b");
     }
 }

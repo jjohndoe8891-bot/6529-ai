@@ -532,7 +532,7 @@ function signingTool(S, A, G) {
   });
   const saveBtn = el("button", { type: "button", className: "btn btn-sm btn-ghost" }, icon("down", ""), el("span", { textContent: tr("Save the message") }));
   saveBtn.addEventListener("click", save);
-  return el("details", { className: "ways mt16" }, el("summary", { textContent: tr("A hardware wallet or a signing tool") }),
+  return el("details", { className: "ways mt16", open: !!X.err }, el("summary", { textContent: tr("A hardware wallet or a signing tool") }),
     el("div", { className: "mt8" },
       el("p", { className: "cap" }, tr("Most hardware wallets show the words. If yours shows only a long code, check that it starts "), el("span", { className: "mono", textContent: d.digest.slice(0, 10) }), tr(" and ends "), el("span", { className: "mono", textContent: d.digest.slice(-8) }), "."),
       el("p", { className: "small mt12", textContent: tr("With a signing tool: 1. Save the message, authorization.json. 2. Sign it with your tool and your wallet. 3. Paste the signature here.") }),

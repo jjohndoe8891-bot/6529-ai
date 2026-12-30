@@ -262,27 +262,19 @@ fn parse(provider: SearchProvider, v: &Value, count: usize) -> Vec<SearchResult>
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 return None;
             }
-            let text = strip_tags(&s(r, text_field));
-            Some(SearchResult { title: strip_tags(&s(r, "title")), url, text: text.chars().take(1000).collect() })
+            let text = strip_marks(&s(r, text_field));
+            Some(SearchResult { title: strip_marks(&s(r, "title")), url, text: text.chars().take(1000).collect() })
         })
         .take(count)
         .collect()
 }
 
 /// Brave marks the words that matched with `<strong>`; the model gets
-/// plain text.
-fn strip_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    super::html::decode(out.split_whitespace().collect::<Vec<_>>().join(" ").as_str())
+/// plain text. Any other `<` is the text's own, as in `a < b` or
+/// `Vec<String>`.
+fn strip_marks(s: &str) -> String {
+    let plain = s.replace("<strong>", "").replace("</strong>", "");
+    super::html::decode(plain.split_whitespace().collect::<Vec<_>>().join(" ").as_str())
 }
 
 fn why(e: &reqwest::Error) -> String {
@@ -324,5 +316,32 @@ mod tests {
         assert!(check_key("").is_err());
         assert!(check_key("two words").is_err());
         assert!(check_key(&"k".repeat(513)).is_err());
+    }
+
+    #[test]
+    fn a_less_than_sign_in_a_results_text_stays_with_what_follows() {
+        let tavily = |text: &str| {
+            let v = json!({"results": [{"title": text, "url": "https://t.example/", "content": text}]});
+            let r = parse(SearchProvider::Tavily, &v, 5).remove(0);
+            assert_eq!(r.title, r.text);
+            r.text
+        };
+        assert_eq!(tavily("if a > b then stop"), "if a > b then stop");
+        assert_eq!(tavily("if a < b then stop"), "if a < b then stop");
+        assert_eq!(tavily("a Vec<String> holds text"), "a Vec<String> holds text");
+        assert_eq!(tavily("for i<n; i++"), "for i<n; i++");
+    }
+
+    #[test]
+    fn only_the_marks_go_from_a_brave_result() {
+        let brave = |text: &str| {
+            let v = json!({"web": {"results": [{"title": text, "url": "https://b.example/", "description": text}]}});
+            let r = parse(SearchProvider::Brave, &v, 5).remove(0);
+            assert_eq!(r.title, r.text);
+            r.text
+        };
+        assert_eq!(brave("a <strong>Vec</strong>&lt;String&gt; &amp; more"), "a Vec<String> & more");
+        assert_eq!(brave("if <strong>a</strong> < b then stop"), "if a < b then stop");
+        assert_eq!(brave("for i<n; <strong>i++</strong>"), "for i<n; i++");
     }
 }

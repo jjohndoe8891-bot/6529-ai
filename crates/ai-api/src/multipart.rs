@@ -58,6 +58,30 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// A header's value and its parameters, cut at each `;` outside quotes. A
+/// quote opens a value after `=`, and closes it only before a `;` or the
+/// end: some clients write a `"` in a file's name as `\"`.
+fn params(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut from, mut quoted) = (0, false);
+    for (i, b) in value.bytes().enumerate() {
+        match b {
+            b'"' if quoted => {
+                let after = value[i + 1..].trim_start();
+                quoted = !(after.is_empty() || after.starts_with(';'));
+            }
+            b'"' => quoted = value[from..i].trim_end().ends_with('='),
+            b';' if !quoted => {
+                out.push(&value[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&value[from..]);
+    out
+}
+
 pub fn parse(body: &Bytes, boundary: &str) -> Result<Vec<Part>, String> {
     let delim = format!("--{boundary}");
     let delim = delim.as_bytes();
@@ -81,7 +105,7 @@ pub fn parse(body: &Bytes, boundary: &str) -> Result<Vec<Part>, String> {
             let Some((key, value)) = line.split_once(':') else { continue };
             let key = key.trim();
             if key.eq_ignore_ascii_case("content-disposition") {
-                for param in value.split(';').skip(1) {
+                for param in params(value).into_iter().skip(1) {
                     let Some((k, v)) = param.split_once('=') else { continue };
                     let v = v.trim().trim_matches('"').to_string();
                     match k.trim().to_ascii_lowercase().as_str() {
@@ -192,5 +216,38 @@ mod tests {
         assert!(parse(&Bytes::from_static(b"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nno end"), "b")
             .is_err());
         assert!(parse(&Bytes::from_static(b"--b\r\nX: y\r\n\r\nv\r\n--b--"), "b").is_err(), "no name");
+    }
+
+    fn file_part(disposition: &str) -> Result<Part, String> {
+        let body = format!("--b\r\nContent-Disposition: form-data; {disposition}\r\n\r\nRIFF\r\n--b--\r\n");
+        parse(&Bytes::from(body), "b").map(|mut parts| parts.remove(0))
+    }
+
+    #[test]
+    fn a_semicolon_in_a_quoted_file_name_is_part_of_it() {
+        for (disposition, want) in [
+            ("name=\"file\"; filename=\"Memo 2.m4a\"", "Memo 2.m4a"),
+            ("name=\"file\"; filename=\"Memo; 2.m4a\"", "Memo; 2.m4a"),
+            ("filename=\"Memo; name=x; 2.m4a\" ; name=\"file\"", "Memo; name=x; 2.m4a"),
+        ] {
+            let part = file_part(disposition).unwrap();
+            assert_eq!((part.name.as_str(), part.filename.as_deref()), ("file", Some(want)), "{disposition}");
+        }
+    }
+
+    /// Unquoted values, a quote inside a name as older curl writes it, and
+    /// a name that ends in a backslash.
+    #[test]
+    fn other_file_names_read_as_before() {
+        for (disposition, want) in [
+            ("name=file; filename=a.wav", "a.wav"),
+            ("name = \"file\" ;filename = \"a.wav\";", "a.wav"),
+            ("filename=\"a\\\"b.wav\"; name=\"file\"", "a\\\"b.wav"),
+            ("filename=\"a\\\"; name=\"file\"", "a\\"),
+            ("filename=\"\"; name=\"file\"", ""),
+        ] {
+            let part = file_part(disposition).unwrap();
+            assert_eq!((part.name.as_str(), part.filename.as_deref()), ("file", Some(want)), "{disposition}");
+        }
     }
 }

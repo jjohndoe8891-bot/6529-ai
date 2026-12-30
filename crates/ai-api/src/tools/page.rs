@@ -114,12 +114,24 @@ enum TextKind {
     Plain,
 }
 
-/// The body as text: UTF-8, or Latin-1 when the content type says so.
+/// What windows-1252 has at 0x80 to 0x9F, where Latin-1 has control
+/// characters. The five bytes it leaves out stay those.
+const WINDOWS_1252: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’',
+    '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+/// The body as text: UTF-8, or windows-1252 when the content type says so
+/// or says Latin-1 or ASCII, which browsers read as windows-1252.
 fn decode(bytes: &[u8], content_type: &str) -> String {
     let lower = content_type.to_ascii_lowercase();
     let latin1 = ["iso-8859-1", "latin1", "windows-1252", "us-ascii"].iter().any(|c| lower.contains(c));
     if latin1 && std::str::from_utf8(bytes).is_err() {
-        return bytes.iter().map(|&b| char::from(b)).collect();
+        let char_of = |b: u8| match b {
+            0x80..=0x9f => WINDOWS_1252[usize::from(b - 0x80)],
+            _ => char::from(b),
+        };
+        return bytes.iter().map(|&b| char_of(b)).collect();
     }
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -264,5 +276,21 @@ mod tests {
         assert_eq!(kind_of("image/png"), None);
         assert_eq!(decode(&[0x63, 0x61, 0x66, 0xe9], "text/plain; charset=ISO-8859-1"), "café");
         assert_eq!(decode("café".as_bytes(), "text/plain; charset=iso-8859-1"), "café");
+    }
+
+    /// Web pages that say Latin-1 or ASCII are read as windows-1252, as
+    /// browsers do.
+    #[test]
+    fn a_windows_1252_pages_quotes_dashes_and_euro_are_read() {
+        for charset in ["windows-1252", "ISO-8859-1", "latin1", "us-ascii"] {
+            let ct = format!("text/html; charset={charset}");
+            assert_eq!(decode(b"caf\xe9 \xa3\xff", &ct), "café £ÿ", "{charset}");
+            assert_eq!(decode(b"\x93It\x92s\x94 \x96 \x80\x35\x85", &ct), "“It’s” – €5…", "{charset}");
+        }
+        let all: Vec<u8> = (0x80..=0x9f).collect();
+        assert_eq!(
+            decode(&all, "text/plain; charset=windows-1252"),
+            "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ"
+        );
     }
 }

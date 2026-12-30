@@ -238,7 +238,8 @@ body.chatting .foot { display: none; }
 #language-dialog .btn, .ai-convobar .btn, .ai-composer .btn { height: auto; min-height: 40px; white-space: normal; overflow-wrap: anywhere; }
 .ai-convobar { flex-wrap: wrap; }
 .ai-convobar .ai-select { min-width: min(100%, 7rem); }
-.ai-bubble, .md p, .ai-chatopen, textarea { unicode-bidi: plaintext; }
+.ai-bubble, .md p, .md li, .md h1, .md h2, .md h3, .md h4, .md h5, .md h6,
+.ai-chatopen, textarea { unicode-bidi: plaintext; }
 code, pre, .mono, input[type="password"], #folder-path, .ai-toolraw { direction: ltr; unicode-bidi: isolate; }
 [dir="rtl"] .topend { margin-left: 0; margin-right: auto; }
 [dir="rtl"] .ai-chatopen { text-align: start; }

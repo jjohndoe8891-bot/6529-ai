@@ -784,7 +784,7 @@ async fn service_text(data: &std::path::Path, json: bool) -> String {
     .await;
     let found = match asked {
         Ok(Ok(f)) => f,
-        _ => service::Found::from_managed(service::managed(&platform, &service::System)),
+        _ => service::Found::unanswered(service::managed(&platform, &service::System), &platform, data),
     };
     if json {
         format!("{}\n", found.json(&platform))

@@ -69,6 +69,10 @@ pub(crate) fn text(v: &Value) -> String {
             out.push_str(&format!("serving {} for {}\n", count(models, "model"), s(&serving["account"])));
         }
         Some("waiting") => out.push_str(&format!("not serving yet: {}\n", s(&serving["detail"]))),
+        // The page's choice in network.json outlasts the config's offer.
+        _ if v["choice"]["fromPage"] == Value::Bool(true) && v["choice"]["serve"] == Value::Bool(false) => {
+            out.push_str("serving nothing: turn it on in the page, under Provider, Start\n");
+        }
         _ => out.push_str("serving nothing: [network] offer names no model\n"),
     }
     // A document gives the announced addresses when there are any, and
@@ -201,6 +205,21 @@ mod tests {
         assert_eq!(text(&page), "the network is off: turn it on in the page, under Provider, Start\n");
         let config = json!({"enabled": false, "status": null, "choice": null});
         assert_eq!(text(&config), "the network is off: [network] enabled = true in the config turns it on\n");
+    }
+
+    #[test]
+    fn serving_turned_off_in_the_page_points_to_the_page_and_not_the_config() {
+        let mut v = json!({"enabled": true,
+            "status": {"network": "lab", "serving": {"state": "off", "account": null, "models": []}},
+            "choice": {"use": true, "serve": false, "fromPage": true, "offer": ["qwen3-4b"]}});
+        let t = text(&v);
+        assert!(!t.contains("names no model"), "{t}");
+        assert!(t.contains("\nserving nothing: turn it on in the page, under Provider, Start\n"), "{t}");
+        // The config decides, and offers nothing.
+        for choice in [json!({"use": true, "serve": false, "fromPage": false, "offer": null}), json!(null)] {
+            v["choice"] = choice;
+            assert!(text(&v).contains("\nserving nothing: [network] offer names no model\n"), "{}", text(&v));
+        }
     }
 
     #[test]

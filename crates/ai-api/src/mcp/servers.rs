@@ -233,6 +233,10 @@ fn missing(id: &str) -> Failure {
     (StatusCode::NOT_FOUND, "not_found", format!("no MCP server {id} is added"))
 }
 
+fn turned_off(s: &Saved) -> Failure {
+    (StatusCode::FORBIDDEN, "tool_off", format!("the MCP server {} is off in Settings", s.name))
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -240,6 +244,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The person's servers.
 pub struct Servers {
     dir: Option<PathBuf>,
+    /// Set when the list couldn't be read at the start.
+    read_only: bool,
     saved: Mutex<Vec<Saved>>,
     writing: Mutex<()>,
     live: Mutex<HashMap<String, Live>>,
@@ -331,14 +337,20 @@ fn check_env_name(n: &str) -> bool {
 }
 
 impl Servers {
-    /// Reads the list kept in `dir`, the data folder.
+    /// Reads the list kept in `dir`, the data folder. Only a list we
+    /// could read tells us which secrets files to delete.
     pub fn load(dir: Option<PathBuf>) -> Servers {
-        let saved = dir.as_deref().map(load_list).unwrap_or_default();
+        let (saved, read_only) = dir.as_deref().map(load_list).unwrap_or_default();
         if let Some(d) = &dir {
-            sweep_orphans(d, &saved);
+            if read_only {
+                log::error!("MCP servers are read-only. Check {} and restart the service.", d.join(FILE).display());
+            } else {
+                sweep_orphans(d, &saved);
+            }
         }
         Servers {
             dir,
+            read_only,
             saved: Mutex::new(saved),
             writing: Mutex::new(()),
             live: Mutex::new(HashMap::new()),
@@ -346,6 +358,13 @@ impl Servers {
             direct: OnceLock::new(),
             remote_client: Mutex::new(None),
         }
+    }
+
+    fn writable_dir(&self) -> Result<PathBuf, Failure> {
+        if self.read_only {
+            return Err(server_error(format!("Check {FILE} in the data folder, then restart the service.")));
+        }
+        self.dir.clone().ok_or_else(no_data_folder)
     }
 
     /// Reaches servers that aren't on loopback with `client` in place of
@@ -513,13 +532,27 @@ impl Servers {
                 if let Some(e) = &found.error {
                     log::info!("mcp: server {} wasn't reached: {e}", s.id);
                 }
-                lock(&self.live).insert(s.id.clone(), found);
+                self.keep(&s.id, found);
             }
         }
     }
 
+    fn find(&self, id: &str) -> Result<Saved, Failure> {
+        lock(&self.saved).iter().find(|s| s.id == id).cloned().ok_or_else(|| missing(id))
+    }
+
+    /// Keeps a connection, unless the server was turned off or removed
+    /// while it was made. `change` and `remove` save the list before they
+    /// drop the connection, so holding the list here leaves no gap.
+    fn keep(&self, id: &str, found: Live) {
+        let saved = lock(&self.saved);
+        if saved.iter().any(|s| s.id == id && s.on) {
+            lock(&self.live).insert(id.to_string(), found);
+        }
+    }
+
     fn save(&self, next: Vec<Saved>) -> Result<(), Failure> {
-        let dir = self.dir.clone().ok_or_else(no_data_folder)?;
+        let dir = self.writable_dir()?;
         let path = dir.join(FILE);
         let mut bytes = serde_json::to_vec_pretty(&next).map_err(|e| server_error(e.to_string()))?;
         bytes.push(b'\n');
@@ -531,7 +564,7 @@ impl Servers {
 
     /// Adds a server once it answers and lists its tools.
     pub async fn add(&self, body: AddServerBody, tools: &Tools) -> Result<McpServerView, Failure> {
-        let dir = self.dir.clone().ok_or_else(no_data_folder)?;
+        let dir = self.writable_dir()?;
         let name = check_name(&body.name)?;
         let (url, command) = match (body.url.as_deref().map(str::trim), body.command.as_deref().map(str::trim)) {
             (Some(u), None) if !u.is_empty() => (Some(check_url(u)?.to_string()), None),
@@ -643,13 +676,14 @@ impl Servers {
         }
         drop(w);
         log::info!("mcp: server {id} added, {} tools", found.tools.len());
-        lock(&self.live).insert(id, found);
+        self.keep(&id, found);
         Ok(self.view(&saved))
     }
 
     /// Turns a server or its tools on or off, or changes which tools run
     /// without asking.
     pub fn change(&self, id: &str, body: ChangeServerBody) -> Result<McpServerView, Failure> {
+        self.writable_dir()?;
         let _w = lock(&self.writing);
         let mut next = lock(&self.saved).clone();
         let s = next.iter_mut().find(|s| s.id == id).ok_or_else(|| missing(id))?;
@@ -678,18 +712,21 @@ impl Servers {
 
     /// Connects again and lists the tools anew.
     pub async fn refresh(&self, id: &str, tools: &Tools) -> Result<McpServerView, Failure> {
-        let s = lock(&self.saved).iter().find(|s| s.id == id).cloned().ok_or_else(|| missing(id))?;
+        let s = self.find(id)?;
+        if !s.on {
+            return Err(turned_off(&s));
+        }
         let found = {
             let _c = self.connecting.lock().await;
             self.connect(&s, &self.read_secret(&s), tools).await
         };
-        lock(&self.live).insert(id.to_string(), found);
-        Ok(self.view(&s))
+        self.keep(id, found);
+        Ok(self.view(&self.find(id)?))
     }
 
     /// Removes a server and its secrets file.
     pub fn remove(&self, id: &str) -> Result<McpServersReply, Failure> {
-        let dir = self.dir.clone().ok_or_else(no_data_folder)?;
+        let dir = self.writable_dir()?;
         let w = lock(&self.writing);
         let mut next = lock(&self.saved).clone();
         let at = next.iter().position(|s| s.id == id).ok_or_else(|| missing(id))?;
@@ -710,9 +747,9 @@ impl Servers {
     /// Runs one call the page asks for: a tool the server listed, that is
     /// on, on a server that is on.
     pub async fn call(&self, id: &str, body: CallServerBody, tools: &Tools) -> Result<CallServerReply, Failure> {
-        let s = lock(&self.saved).iter().find(|s| s.id == id).cloned().ok_or_else(|| missing(id))?;
+        let s = self.find(id)?;
         if !s.on {
-            return Err((StatusCode::FORBIDDEN, "tool_off", format!("the MCP server {} is off in Settings", s.name)));
+            return Err(turned_off(&s));
         }
         if !body.arguments.is_object() {
             return Err(bad("arguments must be a JSON object"));
@@ -787,14 +824,20 @@ impl Servers {
         Ok(CallServerReply { text: outcome.text, is_error: outcome.is_error, for_model })
     }
 
-    /// Connects to one server if it isn't connected.
+    fn connected(&self, id: &str) -> bool {
+        lock(&self.live).get(id).and_then(|l| l.client.as_ref()).is_some_and(|c| c.is_alive())
+    }
+
+    /// Connects to one server if it isn't connected. A connected one
+    /// doesn't wait for another server's connection.
     async fn connect_one(&self, s: &Saved, tools: &Tools) {
+        if self.connected(&s.id) {
+            return;
+        }
         let _c = self.connecting.lock().await;
-        let connected =
-            lock(&self.live).get(&s.id).and_then(|l| l.client.as_ref().map(|c| c.is_alive())).unwrap_or(false);
-        if !connected {
+        if !self.connected(&s.id) {
             let found = self.connect(s, &self.read_secret(s), tools).await;
-            lock(&self.live).insert(s.id.clone(), found);
+            self.keep(&s.id, found);
         }
     }
 }
@@ -829,17 +872,21 @@ fn sweep_orphans(dir: &Path, saved: &[Saved]) {
     }
 }
 
-fn load_list(dir: &Path) -> Vec<Saved> {
+/// Returns the list and whether changes must wait for repair.
+fn load_list(dir: &Path) -> (Vec<Saved>, bool) {
     let path = dir.join(FILE);
     match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            log::error!("{} is not the list of MCP servers ({e}); none is used", path.display());
-            Vec::new()
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(list) => (list, false),
+            Err(e) => {
+                log::error!("{} is not the list of MCP servers ({e}); none is used", path.display());
+                (Vec::new(), true)
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
         Err(e) => {
             log::error!("cannot read {}: {e}; no MCP server is used", path.display());
-            Vec::new()
+            (Vec::new(), true)
         }
     }
 }
@@ -886,6 +933,49 @@ mod tests {
         assert!(!left.contains(&"mcp-server-dead0000.json".to_string()), "{left:?}");
         assert!(!left.contains(&"mcp-server-aaaa0002.json".to_string()), "a server kept without a secret: {left:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restart_keeps_tokens_and_the_list_when_the_list_is_broken() {
+        check_recovery("broken", |path| std::fs::write(path, b"[").unwrap());
+    }
+
+    #[test]
+    fn a_restart_keeps_tokens_and_the_list_when_the_list_cannot_be_read() {
+        check_recovery("unreadable", |path| {
+            std::fs::remove_file(path).unwrap();
+            std::fs::create_dir(path).unwrap();
+        });
+    }
+
+    fn check_recovery(tag: &str, damage: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("ai-api-mcp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        let list = dir.join(FILE);
+        let good = serde_json::json!([
+            {"id": "aaaa0001", "name": "Kept", "url": "https://a.example/mcp", "keyed": true, "addedAt": 1}
+        ])
+        .to_string();
+        std::fs::write(&list, &good).unwrap();
+        let secret = Servers::secret_path(&dir, "aaaa0001");
+        std::fs::write(&secret, "{}").unwrap();
+        damage(&list);
+        let damaged = std::fs::read(&list).ok();
+        let again = Servers::load(Some(dir.clone()));
+        assert!(again.views().servers.is_empty());
+        assert!(secret.exists(), "the start deleted the server's token file");
+        assert!(again.save(vec![]).is_err(), "a change was kept over a list the service could not read");
+        assert_eq!(std::fs::read(&list).ok(), damaged);
+        if list.is_dir() {
+            std::fs::remove_dir(&list).unwrap();
+        }
+        std::fs::write(&list, &good).unwrap();
+        let repaired = Servers::load(Some(dir.clone()));
+        assert_eq!(repaired.views().servers.len(), 1);
+        repaired.remove("aaaa0001").unwrap();
+        assert!(!secret.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

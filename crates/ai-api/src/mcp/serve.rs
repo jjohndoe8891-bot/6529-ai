@@ -469,6 +469,15 @@ impl Progress {
         };
         let _ = tx.send(Bytes::from(event)).await;
     }
+
+    /// Ends once the app has closed the stream; never for a plain JSON
+    /// answer, whose call ends with its connection.
+    async fn left(&self) {
+        match &self.tx {
+            Some(tx) => tx.closed().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 /// `f`, with a tick every 10 seconds while it runs.
@@ -662,7 +671,13 @@ async fn ask_owner(
             log::info!("mcp: key {}'s {name} call waits for the person ({id})", cx.key.id);
             p.tick("Waiting for the person to allow this call in 6529 AI").await;
             let tick = || p.tick("Waiting for the person to allow this call in 6529 AI");
-            cx.state.mcp.approvals.wait(&id, wait, tick).await
+            // An app that left gets no result, so its call leaves the yes
+            // for the same call sent again.
+            tokio::select! {
+                biased;
+                () = p.left() => Asked::Waiting(id.clone()),
+                asked = cx.state.mcp.approvals.wait(&id, wait, tick) => asked,
+            }
         }
         other => other,
     };
