@@ -759,7 +759,13 @@ impl Kubo {
                 }
                 Ok(())
             };
-            let reason = match ready.await {
+            // A stop doesn't wait out a slow start, which would keep the
+            // repository held. The node that is starting is stopped below.
+            let ready = tokio::select! {
+                ready = ready => ready,
+                _ = stop_requested(&mut stop) => break,
+            };
+            let reason = match ready {
                 Ok(()) => {
                     status.send_replace(KuboStatus::Running { peer_id: self.peer_id.clone() });
                     let started = Instant::now();

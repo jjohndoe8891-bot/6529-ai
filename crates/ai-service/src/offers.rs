@@ -2751,6 +2751,57 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// IPFS is turned off and on again, while Kubo is still starting
+    /// (`slow`) or once it runs.
+    async fn ipfs_off_and_on(tag: &str, slow: bool) {
+        let data = temp_dir(tag);
+        if slow {
+            std::fs::write(data.join("hold-start"), "").unwrap();
+        }
+        let ipfs = IpfsConfig {
+            enabled: true,
+            kubo: Some(fake_ipfs()),
+            storage_gb: 1.0,
+            api_port: Some(free_port()),
+            gateway_port: Some(free_port()),
+            swarm_port: Some(free_port()),
+            ..Default::default()
+        };
+        let cfg = offer_config::Offers { ipfs, ..Default::default() };
+        let offers = Offers::new();
+        let rt = OfferRuntime::start(&cfg, inference(&data, &[]), &data, offers.clone());
+        let switch = switch(&offers).await;
+        if slow {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !data.join("held").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("Kubo is starting");
+        } else {
+            wait_for(&offers, Offer::Ipfs, running).await;
+        }
+        switch.set(Offer::Ipfs, false).await.unwrap();
+        assert_eq!(offers.state(Offer::Ipfs), OfferState::Off);
+        switch.set(Offer::Ipfs, true).await.unwrap();
+        let _ = std::fs::remove_file(data.join("hold-start"));
+        let state = wait_for(&offers, Offer::Ipfs, |s| running(s) || failed_state(s)).await;
+        assert!(running(&state), "{state:?}");
+        rt.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipfs_turned_off_during_a_slow_kubo_start_turns_on_again() {
+        ipfs_off_and_on("kubo-slow", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipfs_turned_off_once_kubo_runs_turns_on_again() {
+        ipfs_off_and_on("kubo-quick", false).await;
+    }
+
     #[test]
     fn turning_announcing_off_on_the_page_drops_the_configs_addresses() {
         let cfg = IpfsConfig {
