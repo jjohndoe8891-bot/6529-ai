@@ -107,6 +107,8 @@ async fn add_sealed(ipfs: &IpfsOffer, sealed: &Path, len: u64, requested_by: &st
     // Added unpinned, so the pin below is the only one, and a pin it
     // refuses leaves nothing pinned. Kubo keeps no file name in the DAG of
     // a file added alone; the tar's SHA-256 isn't given in any case.
+    // Keep collection from removing unpinned blocks until the pin completes.
+    let _blocks = ipfs.client.hold_blocks().await;
     let added = match ipfs.client.add_file("checkpoint", file, len, false, ADD_TIMEOUT).await {
         Ok(a) => a,
         Err(e) => return Kept::Local(format!("adding it to Kubo failed: {e}")),
