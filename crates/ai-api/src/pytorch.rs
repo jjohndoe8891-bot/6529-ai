@@ -17,7 +17,8 @@
 //! A run past `pytorch_timeout_secs` is stopped inside the session by
 //! coreutils' `timeout`, since gVisor can't pass on the kill the host's
 //! `runsc exec` gets, and the engine then ends the session, so nothing the
-//! run started outlives it. Session IDs starting `pt-` are the engines'
+//! run started outlives it. It does the same when the client leaves during a
+//! run. Session IDs starting `pt-` are the engines'
 //! (`RESERVED_PREFIX`): an app key or another computer can't start one, and
 //! before each run the engine checks that the session is the one it made.
 
@@ -42,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 
 use crate::offers::{describe, CreateSession, HostFail, HostOffer, Offers};
 use crate::reply::{error, json as json_reply, Body};
@@ -122,8 +123,7 @@ pub async fn start(
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let key = crate::offers::hex(&ai_store::random_bytes(24));
     let session_id = session_of(&entry.model.id)?;
-    let model =
-        Arc::new(Model { offers, entry, dir, code, opts, key: key.clone(), session_id, held: Mutex::new(None) });
+    let model = Arc::new(Model { offers, entry, dir, code, opts, key: key.clone(), session_id, held: Arc::default() });
     let (stop, stopped) = watch::channel(false);
     tokio::spawn(accept(listener, model.clone(), stopped));
     Ok(PyTorchEngine { base_url: format!("http://127.0.0.1:{port}"), key, model, stop })
@@ -399,7 +399,35 @@ struct Model {
     session_id: SessionId,
     /// The model's session, once a request made it. Holding the lock is
     /// one request's turn.
-    held: Mutex<Option<Held>>,
+    held: Arc<Mutex<Option<Held>>>,
+}
+
+/// A run under way, with its request's turn. Dropped before the run ends,
+/// as when the client leaves, it ends the session, since the run would go
+/// on in it, and keeps the turn until the session is gone.
+struct Turn {
+    model: String,
+    offers: Arc<Offers>,
+    host: Arc<HostOffer>,
+    held: Option<OwnedMutexGuard<Option<Held>>>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let Some(mut held) = self.held.take() else { return };
+        let (Some(h), Ok(rt)) = (held.take(), tokio::runtime::Handle::try_current()) else { return };
+        let (model, egress, host) = (std::mem::take(&mut self.model), self.offers.egress(), self.host.clone());
+        log::info!(
+            "{model}: the client left during its run; ending session {}, and the next request makes it again",
+            h.id
+        );
+        rt.spawn(async move {
+            if let Err(e) = host.stop(&h.id, egress.as_deref()).await {
+                log::warn!("{model}: session {} can't be ended after its client left: {}", h.id, describe(&e));
+            }
+            drop(held);
+        });
+    }
 }
 
 fn unavailable(message: impl Into<String>) -> Fail {
@@ -415,7 +443,7 @@ impl Model {
                 self.entry.model.id
             ))
         })?;
-        let mut held = self.held.lock().await;
+        let mut held = self.held.clone().lock_owned().await;
         let started = Instant::now();
         // Made again when it ended, as from the Provider screen, or when the
         // session under its ID isn't the one the engine made.
@@ -450,7 +478,16 @@ impl Model {
         let limit = self.opts.request_timeout;
         let exec = self.exec_request(&ask, threads)?;
         let run_started = Instant::now();
+        let mut turn = Turn {
+            model: self.entry.model.id.clone(),
+            offers: self.offers.clone(),
+            host: host.clone(),
+            held: Some(held),
+        };
         let result = host.exec(&id, exec).await;
+        let Some(mut held) = turn.held.take() else {
+            return Err(unavailable(format!("{}: its turn ended", self.entry.model.id)));
+        };
         if timed_out(&result, run_started.elapsed(), limit) {
             // The run may still be running: when the host's own wait ran out,
             // it ignored `timeout`'s signals or `timeout` itself was killed,
