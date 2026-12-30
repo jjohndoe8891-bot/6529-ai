@@ -89,6 +89,7 @@ log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 # --- The launch-time variables, checked before anything is made. ---------------
+[[ "$MAX_MINUTES" =~ ^[1-9][0-9]{0,8}$ ]] || die "MAX_MINUTES must be 1 to 999999999 whole minutes"
 CONFIG_PATH="$CONFIG"
 case "$CONFIG_PATH" in /*) ;; *) CONFIG_PATH="$REPO/$CONFIG_PATH" ;; esac
 [ -f "$CONFIG_PATH" ] || die "no config at $CONFIG"

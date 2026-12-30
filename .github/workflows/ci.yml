@@ -56,7 +56,10 @@ jobs:
         run: python -I scripts/check_writing.py --strict banned,emdash,exclaim,emoji,ids,process,glossary,opening,defensive-heading,mind-reading,self-reference,what-why,opening-caveat,slogan-opener,pointer-ending,disclaimer-pile,negative-close,signpost,trailing,nested,refs
 
       - name: Shell scripts parse
-        run: for f in deploy/*/*.sh; do bash -n "$f"; echo "ok $f"; done
+        run: |
+          shopt -s globstar
+          for f in deploy/**/*.sh; do bash -n "$f"; echo "ok $f"; done
+          for f in deploy/release/linux/debian/{config,postinst,postrm,prerm}; do sh -n "$f"; echo "ok $f"; done
 
       # The Ed25519 and secp256k1 code that checks a release's signatures,
       # against RFC 8032's tests and signatures by the release key; then the

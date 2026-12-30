@@ -1287,9 +1287,10 @@ because every other path touches prompts or money.
 - **The Host header** is `127.0.0.1:<port>` or `[::1]:<port>`, exactly.
   Anything else, `localhost` included, gets HTTP 403 with
   `invalid_host`, which stops DNS rebinding.
-- **Every other request** to `/v1` or `/ai/` carries `Authorization:
-  Bearer <token or app key>`, or the page's session cookie. Without a
-  known, live key or session it gets HTTP 401 with `invalid_api_key`.
+- **Requests that need a key** carry `Authorization: Bearer <token or app key>`
+  or, on the local API, `Authorization: Session <id>`. A cookie never
+  signs the page in. Without a known, live key or session the service
+  answers HTTP 401 with `invalid_api_key`.
 - **Sign-in for the page,** as the validator's page signs in. At start
   the service writes a one-time link,
   `http://127.0.0.1:<port>/login?token=<64 hex>`, to `run/login-url`
@@ -1297,9 +1298,12 @@ because every other path touches prompts or money.
   link. `POST /ai/v1/session/login-url` with the owner token, or with a
   session, gives a fresh one; `6529-ai-cli open` prints it and opens it.
   `GET /login` with an unused token less than 24 hours old answers HTTP
-  303 to `/` and sets the cookie `ai6529_session_<port>`: `HttpOnly`,
-  `SameSite=Strict`, `Path=/`, 7 days, extended at each use. A used,
-  unknown or expired token answers HTTP 303 to `/?login=refused`, and a
+  303 to `/#signin=<token>` without spending it. The page sends `{token}`
+  to `POST /ai/v1/session/login` with its own `Origin`. That spends the
+  token and answers `{session, csrf}`. A wrong origin or a token that no
+  longer works gets HTTP 403. The page keeps the session id in its own
+  storage. Each use extends the session to 7 days. A used, unknown or
+  expired link answers HTTP 303 to `/?login=refused`, and a
   request whose `Sec-Fetch-Site` is `cross-site` HTTP 303 to
   `/?login=elsewhere` without spending the token. Wrong tokens never lock
   anyone out. The service takes the session in place of the owner token
@@ -1320,10 +1324,10 @@ because every other path touches prompts or money.
   session. At most 64 sessions are kept, with at most 16 unused links.
   The sessions outlast a restart. The service keeps them in
   `ui/sessions.json` in the data folder, mode 0600 on Linux and macOS.
-  Each is the SHA-256 of its cookie's value, its CSRF token and when it
+  Each is the SHA-256 of its session id, its CSRF token and when it
   ends, and the service drops those that ended when it reads the file. Unused links
   live in memory, and a restart writes a new one. The gateway has no
-  `/login` and takes no cookie.
+  `/login` and takes no session.
 - **Origins.** A request without an `Origin` header passes. A request with
   one passes when the origin is the page's own (`http://` or `https://`
   and the Host header), or when the app key lists it. Anything else gets
@@ -1334,13 +1338,12 @@ because every other path touches prompts or money.
   origin, for `GET` and `POST` with the `Authorization` and `Content-Type`
   headers, with `Access-Control-Max-Age` 600. Anything else, and any path
   under `/ai/`, gets HTTP 403. A model API reply to a listed origin names it in
-  `Access-Control-Allow-Origin`. No reply allows credentials, so the
-  page's sign-in cookie is never used from another origin.
+  `Access-Control-Allow-Origin`. No reply allows credentials.
 - **The chat page:** `/`, `/index.html`, and the page's modules,
   stylesheets, fonts and icons, such as `/app.js` and `/assets/app.css`,
   are its static files, served without a key, to `GET` and `HEAD` only
   (question 43). They carry no data. The page signs in with a one-time
-  link and keeps no token of its own. It keeps an app key a person
+  link and keeps the session id. It keeps an app key a person
   pastes into it in the browser's local storage, sends it on `/v1` only,
   and refuses anything that doesn't start with `6529ai_`, so it never
   keeps the owner token.
@@ -1863,7 +1866,7 @@ Windows the paths under `/ai/v1/vm/` answer HTTP 501 with
 | `POST /ai/v1/egress/sessions` | Proxy credentials for a session elsewhere, with its policy and the credential routes it gets; the password is shown once (13.7) |
 | `GET /ai/v1/egress/routes`, `POST /ai/v1/egress/routes`, `DELETE /ai/v1/egress/routes/{name}` | List credential routes without their secrets; add one `{name, base, inject, secret}`; remove one and take it from every session (13.7) |
 | `GET /ai/v1/egress/sessions/{id}`, `DELETE /ai/v1/egress/sessions/{id}` | The records' head and the last 50 records; end the credentials and return the final head (13.7) |
-| `GET /ai/v1/session`, `POST /ai/v1/session/logout`, `POST /ai/v1/session/login-url` | The page's sign-in (2.1) |
+| `POST /ai/v1/session/login`, `GET /ai/v1/session`, `POST /ai/v1/session/logout`, `POST /ai/v1/session/login-url` | The page's sign-in (2.1) |
 | `GET /ai/v1/network` | The network as this computer sees it: whether it serves and why not, the models other providers offer, the documents it holds, each listed provider with its source, key, state and ping round trip, each source's count and problem, its peers and its request counts (4.6). `status` is null while the network is off. `choice` gives what the page set: use and serve, the transport, the models offered (null for every model), whom it serves, the models served here, and the providers list from every source with the ones the page removed |
 | `POST /ai/v1/network` `{use, serve}` | Use the network, and serve on it, or neither: kept in `network.json`, and the network starts again as chosen. Serving uses it too. When what `network.json` holds doesn't start at the next start, the network stays off, and `choice.failed` says why |
 | `POST /ai/v1/network/settings` `{transport, offer, whom}` | Each field given replaces the one in force: `tor`, `direct` or `both`; the models to offer while serving, by name, or `["*"]` for every model served here; `{requireAccount, allowAccounts}`, at most 64 accounts. Kept in `network.json`, and the network starts again with them while it runs. A transport that can't reach a provider the page added is refused |

@@ -18,7 +18,8 @@
 # Face keeps in git, not LFS, has no published SHA-256: its SHA-256 column
 # is empty, and the file is checked by its git blob SHA-1 instead. OUT.tsv
 # gets one line a file (model, file name, CID, result) and one line a model
-# (model, "dir", the directory's CID, "ok").
+# (model, "dir", the directory's CID, "ok") only for complete models.
+# Any failed file or directory makes the run exit nonzero.
 #
 # Every CID is made the same way, so anyone can reproduce it with any Kubo:
 # CIDv1, raw leaves, SHA-256, fixed 1 MiB chunks, balanced DAG with Kubo's
@@ -99,11 +100,13 @@ add_from() {
 
 declare -A models=()
 : >"$OUT"
-while IFS= read -r line; do
+while IFS= read -r line || [ -n "$line" ]; do
   # Tabs are whitespace to `read`, which merges two in a row and so loses an
   # empty column; the unit separator is not.
   IFS=$'\x1f' read -r model name url sha bytes sha1 <<<"${line//$'\t'/$'\x1f'}"
   [ -n "$model" ] || continue
+  # A failed row must stay failed even if a later file succeeds.
+  models[$model]=$((${models[$model]:-0} + 1))
   want_sha1=""
   [ -z "$sha" ] && want_sha1=${sha1:-}
   if [ -z "$sha" ] && [ -z "$want_sha1" ]; then
@@ -149,18 +152,27 @@ while IFS= read -r line; do
     printf '%s\t%s\t%s\tmismatch\n' "$model" "$name" "$cid" >>"$OUT"
     continue
   fi
-  ipfs files mkdir -p "/6529-ai/models/$model"
+  ipfs files mkdir -p "/6529-ai/models/$model" || exit 1
   ipfs files rm "/6529-ai/models/$model/$name" >/dev/null 2>&1
-  ipfs files cp "/ipfs/$cid" "/6529-ai/models/$model/$name"
-  models[$model]=1
+  if ! ipfs files cp "/ipfs/$cid" "/6529-ai/models/$model/$name"; then
+    printf '%s\t%s\t%s\tfailed\n' "$model" "$name" "$cid" >>"$OUT"
+    continue
+  fi
+  models[$model]=$((models[$model] - 1))
   printf '%s\t%s\t%s\tok\n' "$model" "$name" "$cid" >>"$OUT"
   log "ok $model/$name $cid"
-done <"$LIST"
+done <"$LIST" || exit 1
+status=0
 
 for model in "${!models[@]}"; do
-  dir=$(ipfs files stat --hash "/6529-ai/models/$model")
-  ipfs pin add "$dir" >/dev/null
+  if [ "${models[$model]}" != 0 ] || ! dir=$(ipfs files stat --hash "/6529-ai/models/$model") ||
+    [ -z "$dir" ] || ! ipfs pin add "$dir" >/dev/null; then
+    printf '%s\tdir\t\tfailed\n' "$model" >>"$OUT"
+    status=1
+    continue
+  fi
   printf '%s\tdir\t%s\tok\n' "$model" "$dir" >>"$OUT"
   log "directory $model $dir"
 done
 log "done"
+exit "$status"

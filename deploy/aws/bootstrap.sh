@@ -423,7 +423,9 @@ ReadWritePaths=$DATA
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now 6529-ai.service
+  systemctl enable 6529-ai.service
+  # A repeat run replaces the binary and config even when the unit is active.
+  systemctl restart 6529-ai.service
   # So 6529-ai-cli finds the service's data folder in any shell on the box.
   printf 'export AI_6529_DATA=%s\nexport PATH="%s/bin:$PATH"\n' "$DATA" "$DATA" >/etc/profile.d/6529-ai.sh
 }

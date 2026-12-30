@@ -966,7 +966,7 @@ def scan_history(deny, remote, also=()):
     unscanned = []
     if remote:
         local = set(commits)
-        for line in git("ls-remote", remote, check=False).splitlines():
+        for line in git("ls-remote", remote).splitlines():
             sha, ref = line.split("\t", 1)
             if sha not in local:
                 unscanned.append((ref, sha))

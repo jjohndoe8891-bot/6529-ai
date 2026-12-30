@@ -434,9 +434,9 @@ The service serves each file under `crates/ai-web/static/` at its path,
 and it imports the rest; the browser runs the files in git as they are.
 The page signs in with a one-time link, as the 6529 validator's page
 does, and never keeps the owner token. Chat, Image and Speech call `/v1`
-with the session's cookie, or with an app key pasted into the page, which
+with `Authorization: Session <id>` or with an app key pasted into the page, which
 refuses anything that doesn't start with `6529ai_`. Provider and Keys
-call the management API under `/ai/v1/` with the cookie only; without a
+call the management API under `/ai/v1/` with the session only; without a
 session they say that these screens need a sign-in link. Every request
 that changes something carries the session's CSRF token. Provider's
 Machine section reads `/ai/v1/status` every 10 seconds while it is open,
@@ -484,17 +484,19 @@ box.
 3. The service reads the key. Locally the owner token is compared in
    constant time. Any other key must start with `6529ai_` and is looked up
    by its SHA-256 in the store, and it must be neither revoked nor
-   expired. No key, or an unknown one, gets HTTP 401.
-4. A request with no key can carry the page's session cookie, which the
-   service takes in place of the owner token, on the local surface only.
+   expired. A request that needs a key and has neither a live key nor a
+   session gets HTTP 401.
+4. On the local surface only, `Authorization: Session <id>` stands for
+   the owner token. A cookie never signs the page in.
    If the request carries an Origin header, the origin must be the
-   service's own, or one the key lists; else HTTP 403. With the cookie,
-   a request other than GET also needs the session's CSRF token and the
-   page's own Origin, else HTTP 403. Paths under `/ai/` need the owner
-   token or the session, else HTTP 403. Two paths need no key:
-   `/ai/v1/identity`, which the command line uses, as "What each part
-   trusts" below says, and `GET /ai/v1/session`, which tells the page
-   whether it is signed in.
+   service's own, or one the key lists; else HTTP 403. With a session,
+   a request other than GET or HEAD also needs the session's CSRF token
+   and the page's own Origin, else HTTP 403. Paths under `/ai/` need the
+   owner token or the session, else HTTP 403; an app key with sessions
+   allowed also reaches the VM and egress session paths. The command
+   line checks `/ai/v1/identity` without a key. The page reads
+   `GET /ai/v1/session` and signs in at `POST /ai/v1/session/login`
+   without one too.
 5. The service reads the body, up to 64 MiB locally and 1 MiB on the
    gateway. It finds the engine serving that model with that modality.
    The answer is HTTP 404 when there is none, 403 when the key's model
@@ -867,19 +869,20 @@ provider's address.
    token for a fresh one, checks that it points at the address in
    `run/api.json`, prints it and opens it in the default browser.
 2. `GET /login?token=...` with a token the service made, unused and less
-   than 24 hours old, answers HTTP 303 to `/` with the cookie
-   `ai6529_session_<port>`: `HttpOnly`, `SameSite=Strict`, `Path=/`,
-   7 days. The token is spent. Any other token, or a second use, answers
-   HTTP 303 to `/?login=refused`. A request whose `Sec-Fetch-Site` is
-   `cross-site` answers HTTP 303 to `/?login=elsewhere` and leaves the
-   token unspent.
-3. The page reads `GET /ai/v1/session`, which answers `{authenticated,
-   csrf}` to any caller, and sends the CSRF token in `X-CSRF-Token` with
-   every request that changes something.
+   than 24 hours old, answers HTTP 303 to `/#signin=<token>` without
+   spending it. A used, unknown or expired token gets HTTP 303 to
+   `/?login=refused`. A request whose `Sec-Fetch-Site` is `cross-site`
+   gets HTTP 303 to `/?login=elsewhere` and leaves the token unspent.
+3. The page sends `{token}` to `POST /ai/v1/session/login` with its own
+   Origin. The service spends the token and answers `{session, csrf}`.
+   The page keeps the session id in its own storage and sends it in
+   `Authorization: Session <id>`. `GET /ai/v1/session` answers
+   `{authenticated, csrf, network}` to any caller. A change also needs
+   the CSRF token in `X-CSRF-Token` and the page's own Origin.
 4. Each use extends the session to 7 days. At most 16 unused links and 64
    sessions are kept, oldest out first. The sessions outlast a restart:
    `ui/sessions.json` in the data folder, 0600 on Unix, holds each one's
-   SHA-256 of the cookie's value, its CSRF token and when it ends. A use
+   SHA-256 of the session id, its CSRF token and when it ends. A use
    rewrites the file once the session's end has moved an hour past the
    file's, so a crash costs a session at most an hour. Unused links live
    in memory only.
@@ -1927,7 +1930,7 @@ The key itself never goes in the catalog.
   hashed again, so anyone who can write to `models/` can replace a file
   without the service noticing. `offers.json` decides which offers
   start, so anyone who can write it turns offers on at the next start.
-- The page trusts its session cookie, and the service trusts a cookie
+- The service takes a session id only in the Session header scheme and
   only from its own list of sessions. The service trusts nothing the
   page says about the account: it checks every signature itself.
 - A signed-in session, like the owner token, can turn any offer on or
@@ -1996,13 +1999,13 @@ The key itself never goes in the catalog.
   has `Sec-Fetch-Site: cross-site`, and the service redirects without
   spending the token. Wrong tokens cost nothing, so no page can lock you
   out by guessing.
-- It can't use the session: the cookie is `SameSite=Strict`, so the
-  browser doesn't send it with another site's requests, and the Host
-  check refuses a name rebound to 127.0.0.1. A change also needs the
-  CSRF token, which only the page reads, and the page's own Origin.
-- The session's limit: a program on this computer that can read the
-  browser's cookies can use the session for up to 7 days from its last
-  use, or until you sign out. A restart doesn't end it.
+- The browser doesn't send the session on its own. The page reads the
+  id from its own storage and sends it in the Authorization header.
+  The Host check refuses a name rebound to 127.0.0.1. A change also
+  needs the CSRF token and the page's own Origin.
+- A program on this computer that can read the stored session id can
+  use it for up to 7 days from its last use, or until you sign out.
+  A restart doesn't end it.
 
 ### The account and the serving key
 
@@ -2658,7 +2661,8 @@ integration tests, these paths have run on real systems:
   this computer's IP address` on both, and the requester listed the
   provider at its onion address. BUILDING.md, under "Over Tor", has the
   configs and the times.
-- On Windows Server 2025, `6529-ai-cli open --print` gave a sign-in
+- In a test of the earlier cookie sign-in on Windows Server 2025,
+  `6529-ai-cli open --print` gave a sign-in
   link, and curl used it once: HTTP 303 with the session cookie, then
   HTTP 303 to `/?login=refused` on a second use. With the cookie, curl
   read `/ai/v1/keys` and `/v1/models`, and a change without the CSRF

@@ -270,7 +270,11 @@ fi
 state() { field "next(o for o in d['offers'] if o['offer'] == '$1')['state']" <<<"$offers"; }
 reason() { field "next(o for o in d['offers'] if o['offer'] == '$1').get('reason')" <<<"$offers"; }
 for offer in vm hosting ipfs internet-access; do
-  [ "$(state "$offer")" != failed ] || bad "the $offer offer failed: $(reason "$offer")"
+  case "$(state "$offer")" in
+    running|off) ;;
+    failed) bad "the $offer offer failed: $(reason "$offer")" ;;
+    *) bad "the $offer offer is not ready: $(state "$offer")" ;;
+  esac
 done
 # bootstrap.sh puts the command line in $DATA/bin; a package puts it on PATH.
 CLI="$DATA/bin/6529-ai-cli"

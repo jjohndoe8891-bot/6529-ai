@@ -79,9 +79,10 @@
    "chat",
    "embeddings",
    "images",
-   "speech to text"
+   "speech to text",
+   "text to speech"
   ],
-  "text": "The app runs a registry entry when its engine is llama.cpp, whisper.cpp or stable-diffusion.cpp and one of its API routes serves what the entry makes: chat, embeddings, images or speech to text. The Mac app also runs entries whose engine is MLX, on Apple silicon with macOS 14 or later. The other entries are pinned on IPFS for engines and routes the app doesn't have yet: PyTorch files, and models that make speech, video, music, labels, relevance scores, 3D objects or robot actions.",
+  "text": "The page counts a registry entry as running on all systems when its engine is llama.cpp, whisper.cpp or stable-diffusion.cpp and one of its API routes serves what the entry makes: chat, embeddings, images, speech to text or text to speech. The app refuses chatterbox and qwen3-tts-1.7b-base. On Linux it also runs vLLM with a separate install. The Mac app also runs entries whose engine is MLX, on Apple silicon with macOS 14 or later. Other entries on IPFS include PyTorch files and models that make video, music, labels, relevance scores, 3D objects or robot actions.",
   "source": "crates/ai-models/src/registry.rs (IndexEntry::serving) and docs/models.md"
  },
  "memoryEstimate": {

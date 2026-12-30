@@ -494,7 +494,7 @@ struct Env {
     registry: Arc<Registry>,
     state: Arc<ApiState>,
     dir: PathBuf,
-    _running: Running,
+    running: Option<Running>,
 }
 
 async fn setup(tag: &str, index: IndexRef, gateways: Vec<String>) -> Env {
@@ -503,7 +503,10 @@ async fn setup(tag: &str, index: IndexRef, gateways: Vec<String>) -> Env {
 
 /// [`setup`] for a computer whose config states `territory`.
 async fn setup_in(tag: &str, index: IndexRef, gateways: Vec<String>, territory: &[&str]) -> Env {
-    let dir = temp_dir(tag);
+    setup_at(temp_dir(tag), index, gateways, territory).await
+}
+
+async fn setup_at(dir: PathBuf, index: IndexRef, gateways: Vec<String>, territory: &[&str]) -> Env {
     let fetcher = Fetcher::new(dir.join("registry"), 0).unwrap().with_retry(2, Duration::from_millis(10));
     let settings = RegistrySettings {
         index,
@@ -520,7 +523,15 @@ async fn setup_in(tag: &str, index: IndexRef, gateways: Vec<String>, territory: 
         ApiState::with_offers(engines, store, OWNER.into(), Mode::Local, offers.clone(), Some(dir.clone())).unwrap();
     let running = serve_local(state.clone(), 0).await.unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    Env { api: format!("http://127.0.0.1:{}", running.port), client, offers, registry, state, dir, _running: running }
+    Env {
+        api: format!("http://127.0.0.1:{}", running.port),
+        client,
+        offers,
+        registry,
+        state,
+        dir,
+        running: Some(running),
+    }
 }
 
 impl Env {
@@ -636,7 +647,7 @@ async fn a_model_fetches_through_a_gateway_and_each_file_is_checked() {
     // The first gateway has nothing; the second has every block.
     let empty = gateway(Arc::new(Mutex::new(GatewayState::default()))).await;
     let gw = gateway(state.clone()).await;
-    let env = setup("gateway", IndexRef::Cid(f.index_cid.clone()), vec![empty, gw]).await;
+    let mut env = setup("gateway", IndexRef::Cid(f.index_cid.clone()), vec![empty, gw.clone()]).await;
     let v = env.fetch("chat").await;
     assert_eq!(v["fetch"]["state"], "fetched", "{v}");
     assert_eq!(v["fetch"]["via"], "gateway");
@@ -645,8 +656,17 @@ async fn a_model_fetches_through_a_gateway_and_each_file_is_checked() {
     assert_eq!(v["onDisk"], true);
     assert_eq!(env.file("chat", "chat.gguf").unwrap(), f.files["chat.gguf"]);
     assert_eq!(env.file("chat", "LICENSE").unwrap(), f.files["LICENSE"]);
-    // The list sees it on disk, after a restart too: the markers say so.
+    // The list sees it on disk before and after a restart.
     let (_, list) = env.get("/ai/v1/registry").await;
+    assert_eq!(list["data"][0]["onDisk"], true);
+
+    env.running.take().unwrap().stop().await;
+    let dir = std::mem::take(&mut env.dir); // Keep the files when the old Env drops.
+    drop(env);
+    let env = setup_at(dir, IndexRef::Cid(f.index_cid.clone()), vec![gw], &[]).await;
+    let (code, list) = env.get("/ai/v1/registry").await;
+    assert_eq!(code, 200, "{list}");
+    assert_eq!(list["data"][0]["name"], "chat");
     assert_eq!(list["data"][0]["onDisk"], true);
 
     // The large file, more than one block, comes by its dag-pb CID and is

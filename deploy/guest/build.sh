@@ -120,32 +120,40 @@ APTOPT=(--aptopt='Acquire::Check-Valid-Until "false"')
 
 # --- The build root: Debian's compiler, e2fsprogs, tar and zstd. --------------
 BUILDER="$WORK/builder"
+# A killed build may have left host mounts behind. Never reuse or remove them.
+command -v mountpoint >/dev/null || die "mountpoint not found"
+for path in "$BUILDER/dev" "$BUILDER/proc"; do
+  if mountpoint -q "$path"; then die "unmount $path before rebuilding"; fi
+done
 if [ ! -x "$BUILDER/usr/bin/gcc" ] || [ ! -x "$BUILDER/usr/bin/zstd" ] \
   || [ "$(cat "$BUILDER/.snapshot" 2>/dev/null)" != "$STAMP" ]; then
   log "making the build root"
-  rm -rf "$BUILDER"
+  rm -rf --one-file-system "$BUILDER"
   mmdebstrap --quiet --variant=minbase --keyring="$KEYRING" "${APTOPT[@]}" --format=directory \
     --include=build-essential,bc,bison,flex,libelf-dev,libssl-dev,xz-utils,cpio,dwarves,e2fsprogs,libarchive13t64,zstd \
     "$SUITE" "$BUILDER" "${MIRRORS[@]}"
   echo "$STAMP" >"$BUILDER/.snapshot"
 fi
 
-in_builder() { # command... -> runs it in the build root, with /dev and /proc
-  mount --bind /dev "$BUILDER/dev"
-  mount -t proc proc "$BUILDER/proc"
+in_builder() ( # command... -> runs it in the build root, with /dev and /proc
+  mount --bind /dev "$BUILDER/dev" || exit 1
+  trap 'umount "$BUILDER/dev" || exit 1' EXIT
+  mount -t proc proc "$BUILDER/proc" || exit 1
+  trap 'umount "$BUILDER/proc" "$BUILDER/dev" || exit 1' EXIT
   local rc=0
   chroot "$BUILDER" env -i LC_ALL=C.UTF-8 PATH=/usr/sbin:/usr/bin:/sbin:/bin SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
     E2FSPROGS_FAKE_TIME="$SOURCE_DATE_EPOCH" HOME=/root "$@" || rc=$?
-  umount "$BUILDER/proc" "$BUILDER/dev"
-  return $rc
-}
+  exit "$rc"
+)
 
 # --- The kernel. ---------------------------------------------------------------
 KERNEL_TAR=$(fetch linux)
 KERNEL_CONFIG=$(fetch "$KERNEL_ROW")
 KVER=$(pin linux release)
 SRC="$BUILDER/build/linux-$KVER"
-if [ ! -f "$SRC/$KERNEL_FILE" ]; then
+# Include the recipe itself: the options below change the pinned config.
+inputs=$(sha256sum "$KERNEL_TAR" "$KERNEL_CONFIG" "${BASH_SOURCE[0]}" | cut -d' ' -f1)
+if [ ! -f "$SRC/$KERNEL_FILE" ] || [ ! -f "$SRC/.config" ] || [ "$(cat "$SRC/.inputs" 2>/dev/null)" != "$inputs" ]; then
   log "building Linux $KVER with $JOBS jobs"
   rm -rf "$SRC"
   mkdir -p "$SRC"
@@ -181,6 +189,7 @@ if [ ! -f "$SRC/$KERNEL_FILE" ]; then
     KBUILD_BUILD_TIMESTAMP="@$SOURCE_DATE_EPOCH" KBUILD_BUILD_USER=ai6529 KBUILD_BUILD_HOST=ai6529 \
     KBUILD_BUILD_VERSION=1 >"$WORK/kernel-build.log" 2>&1 \
     || die "the kernel build failed; see $WORK/kernel-build.log"
+  echo "$inputs" >"$SRC/.inputs"
 fi
 install -m 644 "$SRC/$KERNEL_FILE" "$OUT/$KERNEL_OUT"
 install -m 644 "$SRC/.config" "$OUT/kernel.config"
@@ -226,8 +235,13 @@ sort -u "$WORK/sources.txt" >"$OUT/sources.txt"
 # bundle's licenses.
 rm -rf "$OUT/copyright" "$WORK/doc"
 mkdir -p "$OUT/copyright" "$WORK/doc"
-tar -xf "$ROOT_TAR" -C "$WORK/doc" --wildcards './usr/share/doc/*/copyright'
+tar -xf "$ROOT_TAR" -C "$WORK/doc" './usr/share/doc/'
+# Debian packages can share a doc directory through a relative symlink.
 for f in "$WORK"/doc/usr/share/doc/*/copyright; do
+  case "$(realpath -e "$f")" in
+    "$(realpath "$WORK/doc/usr/share/doc")"/*) ;;
+    *) die "copyright outside the guest docs: $f" ;;
+  esac
   install -m 644 "$f" "$OUT/copyright/$(basename "$(dirname "$f")")"
 done
 

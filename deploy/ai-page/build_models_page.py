@@ -67,6 +67,7 @@ ROUTE_WORDS = {
     "embeddings": "Embeddings",
     "images": "Images from a prompt",
     "speech to text": "Speech to text",
+    "text to speech": "Text to speech",
 }
 SRC = re.compile(r"^https://huggingface\.co/([\w.-]+/[\w.-]+)/blob/([0-9a-f]{40})/(README\.md|config\.json)$")
 
@@ -282,6 +283,8 @@ def route_of(inputs, outputs):
         return "speech to text"
     if "text" in outputs and "text" in inputs:
         return "chat"
+    if "speech" in outputs and "text" in inputs:
+        return "text to speech"
     return None
 
 
@@ -294,9 +297,16 @@ def serving(ix):
     """(engine, route, why not), as IndexEntry::serving decides it."""
     if ix["name"] in ENGINE_ABORTS:
         return None, None, ENGINE_ABORTS[ix["name"]]
+    # registry.rs, SPEECH_REFUSALS
+    if ix["name"] == "chatterbox":
+        return None, None, "The pinned llama.cpp build cannot run the second sequence this model needs."
+    if ix["name"] == "qwen3-tts-1.7b-base":
+        return None, None, "It needs a voice recording, which the speech route does not take."
     engine = next((e for e in ix["engines"] if e in SERVICE_ENGINES), None)
     if engine is None:
         names = and_list(ENGINE_NAMES.get(e, e) for e in ix["engines"])
+        if ix["engines"] == ["vllm"]:
+            return None, None, "vLLM runs on Linux with a separate install, not on every system."
         if ix["engines"] == ["mlx"]:
             return None, None, ("Its engine, MLX, runs in the Mac app alone, on Apple silicon with macOS 14 or "
                                 "later; the Windows and Linux apps refuse it.")
@@ -394,7 +404,7 @@ def read_cached(cache, repo, rev, fname):
 
 def score_found(text, score):
     s = re.sub(r"[^\d.]", "", str(score))
-    return bool(s) and re.search(r"(?<![\d.])" + re.escape(s) + r"(?![\d])", text) is not None
+    return bool(s) and re.search(r"(?<![\d.])" + re.escape(s) + r"(?!\d|\.\d)", text) is not None
 
 
 def hf_url(repo, rev=None):
@@ -491,13 +501,13 @@ def cmd_build(args):
         for b in c.get("benchmarks") or []:
             m = SRC.match(b.get("source") or "")
             if not m:
-                problems.append(f"{folder}: {b.get('name')}: source is not a pinned Hugging Face file")
+                raise SystemExit(f"{folder}: {b.get('name')}: source is not a pinned Hugging Face file")
             else:
                 text = read_cached(args.cache, m.group(1), m.group(2), m.group(3))
                 if text is None:
-                    problems.append(f"{folder}: {b['name']}: {m.group(1)}@{m.group(2)} is not cached")
+                    raise SystemExit(f"{folder}: {b['name']}: {m.group(1)}@{m.group(2)} is not cached")
                 elif not score_found(text, b["score"]):
-                    problems.append(f"{folder}: {b['name']} {b['score']} not found in {m.group(1)}@{m.group(2)}")
+                    raise SystemExit(f"{folder}: {b['name']} {b['score']} not found in {m.group(1)}@{m.group(2)}")
             out = {k: b.get(k) for k in ("name", "score", "unit", "lowerIsBetter", "source", "note")}
             out["lowerIsBetter"] = bool(out["lowerIsBetter"])
             benches.append(out)

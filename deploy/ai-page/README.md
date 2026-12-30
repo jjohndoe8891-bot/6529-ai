@@ -10,7 +10,7 @@ makes from this repository's registry and `curated.json`.
 description, parameters, context length, benchmark scores with the URL
 of the model card they come from, and the speeds 6529 AI measured.
 Every score is a number printed in the cited card at the registry's
-pinned revision; the build checks that it appears there.
+pinned revision; the build stops before writing the page if it cannot verify a score.
 
 ```bash
 python3 -I deploy/ai-page/build_models_page.py fetch --repo . --cache CACHE
@@ -27,5 +27,7 @@ the page.
 "Runs in the app today" follows the app's own rule in
 `crates/ai-models/src/registry.rs`: the entry's engine is llama.cpp,
 whisper.cpp or stable-diffusion.cpp, and one of the app's routes serves
-what it makes. The memory a variant needs is its size divided by 0.85,
+what it makes. The page leaves out models the service refuses and counts
+only engines that run on every system. It explains where MLX and vLLM run.
+The memory a variant needs is its size divided by 0.85,
 the fit rule of the page's first run (`crates/ai-web/static/first-run.js`).

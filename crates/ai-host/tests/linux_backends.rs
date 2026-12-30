@@ -466,8 +466,8 @@ async fn firecracker_session_sleeps_and_wakes() {
         assert!(dir.join(f).is_file(), "{f} is kept");
     }
     // No VM runs, and no tap device is left.
-    let fc = std::process::Command::new("pgrep").args(["-f", "--id e2e-fc-sleep"]).output().unwrap();
-    assert!(fc.stdout.is_empty(), "a Firecracker process runs: {}", String::from_utf8_lossy(&fc.stdout));
+    let fc = std::process::Command::new("pgrep").args(["-f", "--", "--id e2e-fc-sleep"]).output().unwrap();
+    assert_eq!(fc.status.code(), Some(1), "expected pgrep to find no Firecracker process: {fc:?}");
     assert!(!std::path::Path::new(&format!("/sys/class/net/{}", net.tap())).exists());
 
     tokio::time::sleep(Duration::from_secs(20)).await;
