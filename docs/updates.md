@@ -194,7 +194,9 @@ where JSON requires it, and one final line break.
 `release.py` writes the same bytes, which a test checks. The service
 verifies the bytes it received, as received, and never encodes them again. The list holds at
 most 56 KiB; when it would grow past that, `release.py` leaves out the
-oldest test releases first.
+oldest test releases first. It keeps the test release just below each
+stable one, so the updater still sees that a release lay between that
+stable release and the one before (section 8.5).
 
 ### 2.7 This computer's file
 

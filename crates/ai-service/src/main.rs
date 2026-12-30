@@ -57,6 +57,12 @@ and waits for that copy.
 6529-ai sandbox-helper runs the root process that runs sessions' sandboxes
 for the service; 6529-ai sandbox-helper --help says more.";
 
+/// How long the probe at the start may take. Its answer decides the models'
+/// memory and engines until the service stops, so a GPU driver that takes
+/// long to load is waited for. A computer whose readings all answer isn't
+/// held up.
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("sandbox-helper") {
         return sandbox_helper_main();
@@ -316,7 +322,7 @@ async fn run(cfg: Config) -> Result<(), String> {
             Err(e) => log::warn!("{e}; sessions can't start here"),
         }
     }
-    let machine = ai_probe::probe();
+    let machine = ai_probe::probe_within(PROBE_LIMIT);
     let engines_refused = ai_probe::engines_cant_run(&machine);
     if let Some(why) = &engines_refused {
         log::warn!(

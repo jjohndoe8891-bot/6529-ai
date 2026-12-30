@@ -585,7 +585,7 @@ fn turns_table(runs: &[Run]) -> String {
 /// The answers part: for each run and model, the replies that hold the
 /// expected answer, and how many replies match those of the first run in
 /// `runs` on the same computer with the same model, by text and by
-/// whether they are right.
+/// whether they are right. Only questions both runs answered can match.
 fn answers_table(runs: &[Run]) -> String {
     let base = |r: &Run, model: &str| -> Option<(usize, usize)> {
         let b = runs.iter().find(|b| {
@@ -602,7 +602,10 @@ fn answers_table(runs: &[Run]) -> String {
             let (same_text, same_verdict) = match base(r, &a.model) {
                 Some((bi, ba)) if bi != i => {
                     let b = &runs[bi].answers[ba];
-                    let pair = |x: &Answer| b.replies.iter().find(|y| y.id == x.id);
+                    // A question that failed in either run has no reply to
+                    // compare, so it is never the same.
+                    let pair =
+                        |x: &Answer| b.replies.iter().find(|y| y.id == x.id && y.error.is_none() && x.error.is_none());
                     let text = a.replies.iter().filter(|x| pair(x).is_some_and(|y| y.text == x.text)).count();
                     let verdict = a.replies.iter().filter(|x| pair(x).is_some_and(|y| y.right == x.right)).count();
                     (format!("{text} of {total}"), format!("{verdict} of {total}"))
@@ -756,5 +759,42 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("| c8i.xlarge | qwen3-0.6b | fits | - | - | yes |"), "{t}");
+    }
+
+    /// The answers table's row of a second run, beside a first: each reply
+    /// is its text, whether it is right, and whether it failed.
+    fn second_row(first: &[(&str, bool, bool)], second: &[(&str, bool, bool)]) -> String {
+        let of = |label: &str, replies: &[(&str, bool, bool)]| {
+            let mut r = run();
+            r.settings.label = Some(label.into());
+            let replies = replies.iter().enumerate().map(|(i, (text, right, failed))| Answer {
+                id: i as u32,
+                text: text.to_string(),
+                right: *right,
+                error: failed.then(|| "HTTP 503".to_string()),
+            });
+            r.answers.push(AnswersResult { model: "qwen3-0.6b".into(), replies: replies.collect() });
+            r
+        };
+        let t = answers_table(&[of("one", first), of("two", second)]);
+        t.lines().last().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn answered_questions_are_compared_with_the_first_runs() {
+        let row =
+            second_row(&[("4", true, false), ("no", false, false)], &[("4", true, false), ("nope", false, false)]);
+        assert!(row.ends_with("| 1 of 2 | 1 of 2 | 2 of 2 | 0 |"), "{row}");
+    }
+
+    #[test]
+    fn a_question_that_failed_in_either_run_is_not_the_same() {
+        let failed = ("", false, true);
+        let row = second_row(&[("4", true, false), failed], &[("4", true, false), failed]);
+        assert!(row.ends_with("| 1 of 2 | 1 of 2 | 1 of 2 | 1 |"), "both failed: {row}");
+        let row = second_row(&[("4", true, false), ("no", false, false)], &[("4", true, false), failed]);
+        assert!(row.ends_with("| 1 of 2 | 1 of 2 | 1 of 2 | 1 |"), "the second failed: {row}");
+        let row = second_row(&[("4", true, false), failed], &[("4", true, false), ("no", false, false)]);
+        assert!(row.ends_with("| 1 of 2 | 1 of 2 | 1 of 2 | 0 |"), "the first failed: {row}");
     }
 }

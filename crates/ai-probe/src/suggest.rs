@@ -147,7 +147,11 @@ fn sessions(p: &MachineProfile, s: &Setting, offer: Offer) -> OfferSuggestion {
         Os::Macos => {
             Some(format!("{what} run in Linux VMs on Apple's Virtualization framework, which this Mac doesn't offer"))
         }
-        Os::Windows if p.virtualization.hypervisor_platform => None,
+        Os::Windows if p.virtualization.hypervisor_platform == Some(true) => None,
+        Os::Windows if p.virtualization.hypervisor_platform.is_none() => Some(format!(
+            "{what} need Windows Hypervisor Platform, and Windows didn't say in time whether it is on; if it is, \
+             they can run here"
+        )),
         Os::Windows => Some(format!(
             "{what} need Windows Hypervisor Platform, which is off; the installer's choice to turn it on, or Windows \
              Features, turns it on, and Windows restarts to finish"
@@ -662,7 +666,7 @@ mod tests {
                 memory_bytes: 24 * GIB,
             }],
             on_battery: Some(false),
-            virtualization: Virtualization { hyper_v: true, ..Default::default() },
+            virtualization: Virtualization { hyper_v: true, hypervisor_platform: Some(false), ..Default::default() },
             ..MachineProfile::default()
         };
         let list = suggest(&p);
@@ -679,7 +683,7 @@ mod tests {
         );
         // Turned on, sessions run in VMs through OpenVMM.
         let on = MachineProfile {
-            virtualization: Virtualization { hyper_v: true, hypervisor_platform: true, ..Default::default() },
+            virtualization: Virtualization { hyper_v: true, hypervisor_platform: Some(true), ..Default::default() },
             ..p
         };
         let list = suggest(&on);

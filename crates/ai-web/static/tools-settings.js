@@ -140,6 +140,12 @@ export function runHosts() {
  */
 function hostsForm(r, slot) {
   const input = el("input", { id: "run-hosts", type: "text", autocomplete: "off", spellcheck: false, value: r.runHosts.join(", "), placeholder: tr("Such as pypi.org, files.pythonhosted.org") });
+  input.defaultValue = input.value;
+  if (edits) {
+    const old = edits.hosts;
+    if (old && old.value !== old.defaultValue) input.value = old.value;
+    edits.hosts = input;
+  }
   const save = el("button", { type: "submit", className: "btn btn-sm btn-ghost", textContent: tr("Save the hosts") });
   const form = el("form", { className: "ai-form mt8" },
     field(tr("Hosts code can reach"), input, tr("None when empty. Internet access must be on under Provider for any to work.")),
@@ -149,7 +155,9 @@ function hostsForm(r, slot) {
     slot.replaceChildren();
     const hosts = input.value.split(/[,\s]+/).map((h) => h.trim()).filter(Boolean);
     try {
+      const submitted = input.value;
       tools.reply = await callJson("/ai/v1/tools/settings", "POST", { runHosts: hosts });
+      if (edits?.slot === slot && edits.hosts?.value === submitted) delete edits.hosts;
     } catch (err) {
       slot.replaceChildren(errorRow(err, errorText(err, tr("The hosts weren't kept."))));
     }
@@ -186,6 +194,7 @@ function searchForm(r, slot) {
       el("p", { className: "small", textContent: tr`A key for ${name} is kept. The page never shows it again.` }),
       el("div", { className: "btns mt8" }, remove));
   }
+  if (edits?.search) return edits.search;
   const provider = el("select", { id: "search-provider", className: "input ai-select" },
     ...PROVIDERS.map(([id, name]) => el("option", { value: id, textContent: name })));
   const key = el("input", { id: "search-key", type: "password", autocomplete: "off", spellcheck: false, placeholder: tr("Paste the API key") });
@@ -206,6 +215,7 @@ function searchForm(r, slot) {
     events.dispatchEvent(new Event("tools"));
     draw();
   });
+  if (edits) edits.search = form;
   return form;
 }
 
@@ -252,14 +262,22 @@ function recordRows(r) {
   return list;
 }
 
+/** Reuse the live error row and unfinished edits only within this sign-in.
+ * @type {{ session: string, slot: HTMLElement, hosts?: HTMLInputElement, search?: HTMLElement } | null} */
+let edits = null;
+
 function draw() {
   const root = rootEl();
   const r = tools.reply;
+  if (!r || edits?.session !== state.session.id) edits = null;
   if (!r) {
     root.replaceChildren(card(tr("Tools in Chat"), tools.error ? errorRow(tools.error) : el("p", { className: "cap", textContent: tr("Reading the tools.") })));
     return;
   }
-  const slot = el("div", { "aria-live": "polite" });
+  if (!edits) edits = { session: state.session.id, slot: el("div", { "aria-live": "polite" }) };
+  const { slot } = edits;
+  if (!r.tools.some(t => t.key === "runCode" && t.on)) delete edits.hosts;
+  if (r.search.keyed || !r.tools.some(t => t.key === "search" && t.on)) delete edits.search;
   const rows = r.tools.flatMap((t) => {
     const w = TOOL_WORDS[t.key];
     const words = t.on && !t.ready && t.why ? tr`${w.words} It can't run: ${t.why}.` : w.words;

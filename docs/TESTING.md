@@ -2379,7 +2379,8 @@ download if needed, and prints one line per check:
   2 seconds of the Mac's;
 - a second wake of the same generation gets `woken`;
 - it sleeps and wakes again, as generation 2;
-- a session without a sleep policy gets `not_supported` for a sleep.
+- a session without a sleep policy gets `not_supported` for a sleep;
+- every session ends.
 
 ```bash
 deploy/release/test-macos-sleep.sh

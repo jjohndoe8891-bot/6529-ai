@@ -310,11 +310,14 @@ function serverItem(s) {
         el("label", { className: "ai-check", htmlFor: ask.id }, ask, el("span", { textContent: tr("Ask me before each call") }))),
       el("div", { className: "val" }, sw));
   });
+  const list = el("details", { className: "how", open: lists.get(s.id)?.open ?? false },
+    el("summary", { textContent: tr("Its tools") }), ...toolRows,
+    ...(s.skipped.length ? [el("p", { className: "cap mt8", textContent: tr`Left out: ${s.skipped.join("; ")}.` })] : []));
+  if (s.on) lists.set(s.id, list);
   return el("div", { className: "mt12" },
     setrow(s.name, `${where}. ${serverStateWords(s)}`,
       switchEl(s.on, (on) => { change(`/ai/v1/mcp/servers/${encodeURIComponent(s.id)}`, { on }, tr("The change wasn't kept.")); }, false, s.name)),
-    s.on ? el("details", { className: "how" }, el("summary", { textContent: tr("Its tools") }), ...toolRows,
-      ...(s.skipped.length ? [el("p", { className: "cap mt8", textContent: tr`Left out: ${s.skipped.join("; ")}.` })] : [])) : "",
+    s.on ? list : "",
     el("div", { className: "btns mt8" }, refresh, remove));
 }
 
@@ -351,6 +354,7 @@ function addForm(slot) {
       try {
         await callJson("/ai/v1/mcp/servers", "POST", body);
         form.reset();
+        if (adding?.slot === slot) adding = null;
       } catch (err) {
         slot.replaceChildren(errorRow(err, errorText(err, tr("The server wasn't added."))));
         return;
@@ -361,19 +365,35 @@ function addForm(slot) {
   return form;
 }
 
+/** @type {Map<string, HTMLDetailsElement>} */
+const lists = new Map();
+/** @type {{ session: string, panel: HTMLDetailsElement, slot: HTMLElement } | null} */
+let adding = null;
+
 function clientCard() {
-  const slot = el("div", { "aria-live": "polite" });
+  for (const id of lists.keys()) if (!mcp.servers.some(s => s.id === id && s.on)) lists.delete(id);
+  if (!adding) {
+    const slot = el("div", { "aria-live": "polite" });
+    const panel = el("details", { className: "how mt12", open: !mcp.servers.length },
+      el("summary", { textContent: tr("Add a server") }), addForm(slot));
+    adding = { session: state.session.id, panel, slot };
+  }
+  const { panel, slot } = adding;
   return card(tr("MCP servers in Chat"),
     el("p", { className: "small mt8", textContent: tr("Chat gives models the tools of your own MCP servers, and asks you before each call unless you say it needn't.") }),
     mcp.serversError ? errorRow(mcp.serversError) : "",
     ...mcp.servers.map((s) => serverItem(s)),
-    el("details", { className: "how mt12", open: !mcp.servers.length }, el("summary", { textContent: tr("Add a server") }), addForm(slot)),
+    panel,
     howBox(tr("A server's descriptions of its tools reach the model, and so does what its tools give back, quoted as data. A server can describe a tool falsely: read them under Its tools, and keep Ask me before each call on for any tool that changes things."), tr("What a server can do")),
     slot);
 }
 
 function draw() {
   const root = rootEl();
+  if (!state.session.authenticated || adding?.session !== state.session.id) {
+    adding = null;
+    lists.clear();
+  }
   if (!state.session.authenticated) {
     root.replaceChildren();
     return;

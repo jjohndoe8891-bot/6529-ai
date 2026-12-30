@@ -1814,6 +1814,27 @@ def notes_md_ok(data):
     return None
 
 
+def real_time(s, form="%Y-%m-%dT%H:%M:%SZ"):
+    """Whether `s` is a time, or a date, that the calendar has, from 1970
+    on, as ai_releases::time reads it."""
+    if not isinstance(s, str) or not s.isascii() or not (DATE if form == "%Y-%m-%d" else UTC_TIME).fullmatch(s):
+        return False
+    try:
+        return datetime.datetime.strptime(s, form).year >= 1970
+    except ValueError:
+        return False
+
+
+def real_version(s):
+    """Whether `s` is a version as ai_releases::version reads it: no
+    leading zero, in a pre-release part too."""
+    try:
+        version_key(s)
+    except ValueError:
+        return False
+    return True
+
+
 def check_list(feed):
     """Every rule the service checks (ai_releases::Feed::check), so a list
     the service would refuse is never signed. Returns the first broken."""
@@ -1823,17 +1844,17 @@ def check_list(feed):
         return "format is 1"
     if not isinstance(feed.get("sequence"), int) or feed["sequence"] < 1:
         return "sequence starts at 1"
-    if not UTC_TIME.match(feed.get("published", "")):
-        return "published is YYYY-MM-DDTHH:MM:SSZ"
+    if not real_time(feed.get("published")):
+        return "published is a real time, YYYY-MM-DDTHH:MM:SSZ"
     if feed.get("download_page") is not None and not https(feed["download_page"]):
         return "download_page is not an https:// address"
-    if feed.get("min_supported") is not None and not VERSION.match(feed["min_supported"]):
+    if feed.get("min_supported") is not None and not real_version(feed["min_supported"]):
         return "min_supported is not a version"
     if feed.get("deadline") is not None:
         if feed.get("min_supported") is None:
             return "a deadline needs min_supported"
-        if not UTC_TIME.match(feed["deadline"]):
-            return "deadline is YYYY-MM-DDTHH:MM:SSZ"
+        if not real_time(feed["deadline"]):
+            return "deadline is a real time, YYYY-MM-DDTHH:MM:SSZ"
     if feed.get("deadline_reason") is not None and not plain(feed["deadline_reason"], 300):
         return "deadline_reason: one line of at most 300 characters"
     releases = feed.get("releases")
@@ -1857,8 +1878,8 @@ def check_list(feed):
             return f"{v}: severity is a short lowercase word"
         if r.get("reason") is not None and not plain(r["reason"], 300):
             return f"{v}: reason: one line of at most 300 characters"
-        if not DATE.match(r.get("date", "")):
-            return f"{v}: date is YYYY-MM-DD"
+        if not real_time(r.get("date"), "%Y-%m-%d"):
+            return f"{v}: date is a real day, YYYY-MM-DD"
         if not HEX40.match(r.get("commit", "")):
             return f"{v}: commit is 40 lowercase hex digits"
         sid = r.get("software_id", "")
@@ -1886,7 +1907,7 @@ def check_list(feed):
             if not HEX64.match(f.get("sha256", "")) or not isinstance(f.get("size"), int):
                 return f"{v}: {n}: a size and 64 lowercase hex digits of SHA-256"
     for u in feed.get("unsafe_versions") or []:
-        if not VERSION.match(u.get("version", "")):
+        if not real_version(u.get("version", "")):
             return "unsafe_versions: a version"
         if not u.get("reason", "").strip() or not plain(u["reason"], 300):
             return f"unsafe_versions {u.get('version')}: a reason of one line, at most 300 characters"
@@ -2068,14 +2089,26 @@ def next_sequence(previous, now):
     return max(now, previous + 1)
 
 
+def list_unsafe(feed, version, reason):
+    """Lists `version` unsafe for `reason`, in place of a reason it had: the
+    app shows the first one it finds."""
+    others = [u for u in feed.get("unsafe_versions") or [] if u["version"] != version]
+    feed["unsafe_versions"] = others + [{"version": version, "reason": reason}]
+
+
 def write_next(feed_dir, feed):
     """FEED/releases.json.next, unsigned, once it keeps every rule and fits
-    with room for its post-quantum co-signature."""
+    with room for its post-quantum co-signature. The test release just below
+    a stable one stays: without it the updater would take that stable
+    release and the one before as adjacent, and go back between them."""
     data = canonical(feed)
     while len(data) + PQ_MEMBER_BYTES > MAX_LIST:
-        tests = [i for i, r in enumerate(feed["releases"]) if r["channel"] == "test"]
+        listed = feed["releases"]
+        tests = [i for i, r in enumerate(listed) if r["channel"] == "test"
+                 and not (i and listed[i - 1]["channel"] == "stable")]
         if not tests:
-            die("the list and its co-signature are over 56 KiB even without its test releases")
+            die("the list and its co-signature are over 56 KiB even without the test releases it can leave out: "
+                "withdraw the oldest release")
         feed["releases"].pop(tests[-1])
         data = canonical(feed)
     why = check_list(feed)
@@ -2119,7 +2152,7 @@ def cmd_feed(a):
         feed["deadline"], feed["deadline_reason"] = a.deadline, a.deadline_reason
     for u in a.unsafe or []:
         v, _, why = u.partition("=")
-        feed.setdefault("unsafe_versions", []).append({"version": v, "reason": why})
+        list_unsafe(feed, v, why)
     out = Path(a.out or Path(a.dist) / "feed")
     data = write_next(out, feed)
     print(f"wrote {out / 'releases.json.next'}: sequence {feed['sequence']}, {len(releases)} releases, "
@@ -2136,7 +2169,7 @@ def cmd_withdraw(a):
     if not any(r["version"] == a.version for r in feed["releases"]):
         die(f"the list doesn't hold {a.version}")
     if a.unsafe:
-        feed.setdefault("unsafe_versions", []).append({"version": a.version, "reason": a.unsafe})
+        list_unsafe(feed, a.version, a.unsafe)
     else:
         feed["releases"] = [r for r in feed["releases"] if r["version"] != a.version]
     feed["sequence"] = next_sequence(feed["sequence"], now)
@@ -2901,6 +2934,68 @@ def self_test_list():
              four["sequence"] > three["sequence"] and four["releases"] == three["releases"])
         case("a list breaking a rule is never signed",
              check_list({**three, "releases": three["releases"] * 2}) is not None)
+        # Dates no calendar has and a version with a leading zero: the
+        # service refuses the whole list (ai_releases::Feed::check).
+        one = three["releases"][0]
+        limits = {**three, "min_supported": "0.1.0-rc.3", "deadline": "2028-02-29T23:59:59Z"}
+        case("real dates and versions pass",
+             check_list({**limits, "releases": [{**one, "date": "2028-02-29"}],
+                         "unsafe_versions": [{"version": "0.1.0-rc.12", "reason": "Old."}]}) is None)
+        for what, wrong in (
+                ("a release on 30 February", {**limits, "releases": [{**one, "date": "2026-02-30"}]}),
+                ("published on 31 November", {**limits, "published": "2026-11-31T00:00:00Z"}),
+                ("published at 24:00", {**limits, "published": "2026-11-30T24:00:00Z"}),
+                ("a deadline on 29 February 2027", {**limits, "deadline": "2027-02-29T00:00:00Z"}),
+                ("a deadline before 1970", {**limits, "deadline": "1969-12-31T23:59:59Z"}),
+                ("the minimum version rc.03", {**limits, "min_supported": "0.1.0-rc.03"}),
+                ("the unsafe version rc.012",
+                 {**limits, "unsafe_versions": [{"version": "0.1.0-rc.012", "reason": "Old."}]})):
+            case(f"{what}: refused", check_list(wrong) is not None)
+        case("feed --date 2026-02-30: no list written",
+             refused(lambda: cmd_feed(ns(dist=str(dist), notes=str(notes), channel="test", date="2026-02-30",
+                                         out=str(tmp / "f7"))), "date is")
+             and not (tmp / "f7" / "releases.json.next").exists())
+        # The updater goes back only when the list names no release between
+        # the two, so a list cut to its size must not hide that some were.
+        def entry(v, channel):
+            files = [{"name": f"6529-ai-{v}-package-{i}.tar.gz", "size": 10 ** 8 + i, "sha256": "5" * 64}
+                     for i in range(13)]
+            return {"version": v, "channel": channel, "date": "2027-03-01", "commit": commit,
+                    "software_id": "0x" + hashlib.sha256(v.encode()).hexdigest(), "notes": "A summary. " * 40,
+                    "files": files}
+
+        def cut(later):
+            """What a list keeps with `later` test releases above 0.3.0."""
+            listed = {"format": 1, "sequence": 1, "published": "2027-03-01T00:00:00Z", "releases": [
+                *(entry(f"0.3.1-rc.{i}", "test") for i in range(later, 0, -1)), entry("0.3.0", "stable"),
+                *(entry(f"0.2.1-rc.{i}", "test") for i in range(3, 0, -1)), entry("0.2.0", "stable")]}
+            quiet(lambda: write_next(tmp / f"cut{later}", listed))
+            return [r["version"] for r in listed["releases"]]
+
+        case("a list that fits keeps every release", len(cut(5)) == 10)
+        kept = cut(40)
+        case("a list over its size drops the oldest test releases and keeps the newest and both stable ones",
+             kept[0] == "0.3.1-rc.40" and "0.3.1-rc.1" not in kept and "0.2.1-rc.1" not in kept
+             and {"0.3.0", "0.2.0"} <= set(kept))
+        case("a list over its size still names a release between two stable ones that had some",
+             any(v.startswith("0.2.1-rc.") for v in kept))
+        # The app shows the first reason the list gives a version.
+        def shown(folder, version):
+            listed = json.loads((folder / "releases.json.next").read_bytes()).get("unsafe_versions", [])
+            return [u["reason"] for u in listed if u["version"] == version]
+
+        marked = tmp / "marked"
+        shutil.copytree(feed, marked)
+        quiet(lambda: cmd_withdraw(ns(feed=str(marked), version="0.1.0-rc.3", unsafe="A first reason.")))
+        case("withdraw --unsafe: listed with its reason", shown(marked, "0.1.0-rc.3") == ["A first reason."])
+        quiet(lambda: cmd_sign_feed(ns(feed=str(marked))))
+        quiet(lambda: cmd_withdraw(ns(feed=str(marked), version="0.1.0-rc.3", unsafe="A corrected reason.")))
+        case("withdraw --unsafe again: the new reason replaces the first",
+             shown(marked, "0.1.0-rc.3") == ["A corrected reason."])
+        quiet(lambda: cmd_feed(ns(dist=str(second), notes=str(notes), channel="test", previous=str(marked),
+                                  out=str(tmp / "f8"), unsafe=["0.1.0-rc.3=A third reason.", "0.1.0-rc.1=Old."])))
+        case("feed --unsafe for a version --previous already lists: the new reason replaces it",
+             shown(tmp / "f8", "0.1.0-rc.3") == ["A third reason."] and shown(tmp / "f8", "0.1.0-rc.1") == ["Old."])
         failed += self_test_publish(feed, feed3, feed2, case, refused, ns)
         failed += self_test_cosign(tmp, dist, notes, case, refused, ns)
     return failed

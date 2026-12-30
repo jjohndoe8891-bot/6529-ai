@@ -45,7 +45,7 @@ pub use address::check_public_address;
 pub use cpu::engines_cant_run;
 pub use procs::{nvidia_gpu_bytes, process_trees, ProcessTree};
 
-/// `probe()` returns by then even when a helper program or the metadata
+/// [`probe`] returns by then even when a helper program or the metadata
 /// service hangs.
 const BUDGET: Duration = Duration::from_millis(2800);
 
@@ -68,7 +68,15 @@ enum Part {
 /// runs on its own thread and whatever hasn't answered by then is left out.
 /// It does not check for a public address; see [`check_public_address`].
 pub fn probe() -> MachineProfile {
-    let deadline = Instant::now() + BUDGET;
+    probe_within(BUDGET)
+}
+
+/// [`probe`] with `limit` in place of its three seconds, for a caller that
+/// keeps the answer: nvidia-smi can take longer the first time after a
+/// start of the computer, while the driver loads. It returns as soon as
+/// every reading has answered, so only a slow or hung one takes the limit.
+pub fn probe_within(limit: Duration) -> MachineProfile {
+    let deadline = Instant::now() + limit;
     let (tx, rx) = mpsc::channel();
     spawn(&tx, "cpu", || {
         let (cpu, memory) = cpu_and_memory();

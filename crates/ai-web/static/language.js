@@ -19,6 +19,8 @@ export function resolveLanguage(preference, requested) {
       const locale = new Intl.Locale(tag);
       if (supported(locale.baseName)) return locale.baseName;
       if (locale.language === "zh") return locale.maximize().script === "Hant" ? "zh-Hant" : "zh-Hans";
+      // Bokmål is the Norwegian catalog we ship; leave explicit Nynorsk alone.
+      if (locale.language === "no") return "nb-NO";
       const match = names.find((name) => name.split("-")[0] === locale.language);
       if (match) return match;
     } catch {

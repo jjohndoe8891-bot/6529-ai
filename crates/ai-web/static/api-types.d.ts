@@ -3511,9 +3511,9 @@ apple_virtualization: boolean,
 hyper_v: boolean, 
 /**
  * Windows Hypervisor Platform is turned on, which OpenVMM runs each
- * session's VM through.
+ * session's VM through. None off Windows, or when Windows didn't say.
  */
-hypervisor_platform: boolean, };
+hypervisor_platform: boolean | null, };
 
 /**
  * `POST /ai/v1/vm/sessions/{id}/wake`. Without a generation, the one the

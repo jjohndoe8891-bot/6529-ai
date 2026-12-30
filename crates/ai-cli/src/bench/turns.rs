@@ -16,7 +16,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::report::{Turn, TurnsResult};
-use super::{stream_reply, Service, SEED};
+use super::{back, stream_reply, Service, SEED};
 
 /// The conversation's system message: about 250 tokens, the same in
 /// every turn.
@@ -63,6 +63,7 @@ pub fn body(model: &str, messages: &[Value]) -> Value {
 
 /// Runs the conversation with `model`, `turns` of `QUESTIONS` long.
 pub async fn run(api: &Service, model: &str, turns: u32) -> TurnsResult {
+    back(api, model).await;
     let url = format!("{}/v1/chat/completions", api.url());
     let mut messages = vec![json!({"role": "system", "content": SYSTEM})];
     let mut out = TurnsResult { model: model.into(), turns: Vec::new() };

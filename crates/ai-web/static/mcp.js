@@ -4,7 +4,7 @@
 // shown and sent, the words for the person's yes or no to an MCP client's
 // call, and the config other apps need to reach 6529 AI's MCP server.
 // mcp-settings.js draws it.
-import { tr } from "./language.js";
+import { language, tr } from "./language.js";
 
 /**
  * @typedef {import("./api-types").McpServerView} McpServerView
@@ -110,7 +110,11 @@ export function askAsCall(a) {
 export function alwaysWords(a) {
   /** @type {Record<string, string>} */
   const what = { write_file: "writes", delete_file: "deletes", run_code: "runs" };
-  return tr`Allow its ${what[a.tool] || "calls"} from now on`;
+  // Outside English quote the same translated tool label shown in Settings.
+  const label = Object.hasOwn(SERVER_TOOL_WORDS, a.tool)
+    ? SERVER_TOOL_WORDS[/** @type {keyof typeof SERVER_TOOL_WORDS} */ (a.tool)] : a.tool;
+  const action = language.startsWith("en-") ? what[a.tool] || "calls" : `“${label}”`;
+  return tr`Allow its ${action} from now on`;
 }
 
 /**

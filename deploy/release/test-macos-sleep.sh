@@ -56,6 +56,15 @@ finish() {
   for id in $(api GET /ai/v1/vm/sessions | jq -r '.data[].id' 2>/dev/null); do
     api POST "/ai/v1/vm/sessions/$id/stop" >/dev/null
   done
+  # Once a session was asked for, none may be left. A list that can't be
+  # read is a failure too.
+  if [ -n "${made:-}" ]; then
+    if left=$(api GET /ai/v1/vm/sessions | jq -r '.data[].id') && [ -z "$left" ]; then
+      ok "every session ends"
+    else
+      bad "sessions left, or the list can't be read: $left"
+    fi
+  fi
   printf '%d passed, %d failed\n' "$pass" "$fail"
   [ "$fail" = 0 ]
   exit $?

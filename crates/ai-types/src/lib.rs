@@ -202,9 +202,9 @@ pub struct Virtualization {
     /// Windows Hyper-V is available.
     pub hyper_v: bool,
     /// Windows Hypervisor Platform is turned on, which OpenVMM runs each
-    /// session's VM through.
+    /// session's VM through. None off Windows, or when Windows didn't say.
     #[serde(default)]
-    pub hypervisor_platform: bool,
+    pub hypervisor_platform: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -7,7 +7,7 @@
 import { tr } from "./language.js";
 import { callJson } from "./api.js";
 import { loadModels } from "./key.js";
-import { btn, el, flash, icon } from "./page.js";
+import { btn, el, flash, icon, state } from "./page.js";
 import { card, errorRow, field, howBox, mark, pressed, setrow } from "./ui.js";
 import { KIND_LABELS, ROUTE_DETAIL, addBody, chosenWords, filterAvailable, keyMark, newModelsWords, retiredMark, retiredWords, upstreamTerms } from "./upstream-words.js";
 
@@ -33,6 +33,9 @@ const held = {
   removing: null,
   /** @type {UpstreamKind} */
   kind: "openai",
+  /** Reuse the draft only while the choices and sign-in match.
+   * @type {{ session: string, choices: string, form: HTMLFormElement } | null} */
+  draft: null,
 };
 
 /** @param {string} id */
@@ -136,7 +139,9 @@ function confirmRemove(v) {
       if (held.choosing && held.choosing.id === v.id) held.choosing = null;
       changed(tr`${v.name} is removed, with its key.`);
     } catch (err) {
-      held.error = err;
+      await refreshUpstreams();
+      showError(v.id, err);
+      return;
     }
     await refreshUpstreams();
   }));
@@ -204,6 +209,9 @@ function chooser(v, available) {
  */
 function addForm(r) {
   const kinds = r.kinds.filter((k) => !k.added);
+  const choices = JSON.stringify(kinds);
+  const session = state.session.id;
+  if (held.draft?.session === session && held.draft.choices === choices) return held.draft.form;
   if (!kinds.some((k) => k.kind === held.kind)) held.kind = kinds.length ? kinds[0].kind : "openai-compatible";
   const kind = el("select", { id: "upstream-kind", className: "input ai-select" },
     ...kinds.map((k) => el("option", { value: k.kind, textContent: KIND_LABELS[k.kind], selected: k.kind === held.kind })));
@@ -252,6 +260,7 @@ function addForm(r) {
         /** @type {UpstreamModelsReply} */
         const added = await callJson("/ai/v1/upstreams", "POST", body);
         key.value = "";
+        if (held.draft?.form === form) held.draft = null;
         held.choosing = { id: added.upstream.id, available: added.available };
         flash(tr`${added.upstream.name} took the key. Choose which of its models Chat shows.`);
         await refreshUpstreams();
@@ -260,5 +269,6 @@ function addForm(r) {
       }
     });
   });
+  held.draft = { session, choices, form };
   return form;
 }
