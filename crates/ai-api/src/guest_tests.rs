@@ -89,13 +89,18 @@ struct Gateway {
 }
 
 async fn gateway(body: Vec<u8>) -> Gateway {
+    held_gateway(body, Arc::new(tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS))).await
+}
+
+/// As [`gateway`], answering only once `open` has a permit.
+async fn held_gateway(body: Vec<u8>, open: Arc<tokio::sync::Semaphore>) -> Gateway {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let ranges = Arc::new(StdMutex::new(Vec::new()));
     let (body, seen) = (Arc::new(body), ranges.clone());
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let (body, seen) = (body.clone(), seen.clone());
+            let (body, seen, open) = (body.clone(), seen.clone(), open.clone());
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut byte = [0u8; 1];
@@ -120,6 +125,7 @@ async fn gateway(body: Vec<u8>) -> Gateway {
                     ),
                     None => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()),
                 };
+                drop(open.acquire().await.unwrap());
                 let _ = sock.write_all(reply.as_bytes()).await;
                 let _ = sock.write_all(&body[from.unwrap_or(0)..]).await;
             });
@@ -272,6 +278,50 @@ async fn an_archive_whose_hash_differs_is_refused_and_nothing_is_unpacked() {
     assert!(g.ready().is_none());
     assert!(!guest_dir(&data).join(g.pin().id()).exists());
     let _ = std::fs::remove_dir_all(&data);
+}
+
+/// A second call made while the first one's download waits on the gateway,
+/// which then sends `body`. Returns both outcomes and the requests made.
+async fn two_calls_during_one_download(body: Vec<u8>, f: &Fixture) -> (Result<(), String>, Result<(), String>, usize) {
+    let data = temp();
+    let open = Arc::new(tokio::sync::Semaphore::new(0));
+    let gw = held_gateway(body, open.clone()).await;
+    let reg = registry(&data, vec![gw.base.clone()]);
+    let g = guest(&data, pin_of(f));
+    let second = async {
+        while gw.ranges.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let call = g.ensure(Some(&reg), None);
+        tokio::pin!(call);
+        // It waits for the first call's download.
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut call).await.is_err());
+        open.add_permits(100);
+        call.await.map(drop)
+    };
+    let (first, second) = tokio::join!(g.ensure(Some(&reg), None), second);
+    let requests = gw.ranges.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(&data);
+    (first.map(drop), second, requests)
+}
+
+#[tokio::test]
+async fn a_call_that_waited_for_a_failed_download_takes_its_outcome() {
+    let f = fixture();
+    let mut other = f.archive.clone();
+    let last = other.len() - 1;
+    other[last] ^= 0xff;
+    let (first, second, requests) = two_calls_during_one_download(other, &f).await;
+    assert!(first.is_err(), "{first:?}");
+    assert_eq!(second, first);
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn a_call_that_waited_for_a_good_download_takes_its_files() {
+    let f = fixture();
+    let (first, second, requests) = two_calls_during_one_download(f.archive.clone(), &f).await;
+    assert_eq!((first, second, requests), (Ok(()), Ok(()), 1));
 }
 
 #[tokio::test]

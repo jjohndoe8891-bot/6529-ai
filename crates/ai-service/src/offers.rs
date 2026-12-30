@@ -1625,6 +1625,88 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stand-in sandbox helper on a Unix socket, running `offers`.
+    #[cfg(target_os = "linux")]
+    fn helper_on_socket(dir: &Path, socket: &Path, offers: &[Offer]) -> JoinHandle<()> {
+        use ai_host::helper::{Helper, HelperConfig, HelperOffer};
+        use std::os::unix::fs::MetadataExt;
+        let max = ai_host::Limits { cpu_millis: 2000, memory_bytes: 2 << 30, disk_bytes: 4 << 30, pids: 512 };
+        let offers = offers.iter().map(|&o| {
+            let offer = HelperOffer {
+                backend: Arc::new(Obliging),
+                max,
+                max_sessions: 4,
+                images: dir.join("images"),
+                gpu: None,
+                gpu_error: None,
+            };
+            (o, offer)
+        });
+        let cfg = HelperConfig {
+            offers: offers.collect(),
+            session_network: Some(SessionRange::DEFAULT),
+            proxy_listen: None,
+            runner: Arc::new(Succeeds),
+            work: dir.join("work"),
+        };
+        let _ = std::fs::remove_file(socket);
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let group = std::fs::metadata(dir).unwrap().gid();
+        tokio::spawn(ai_host::helper::serve(Arc::new(Helper::new(cfg, "test")), listener, group))
+    }
+
+    /// VMs run through a helper whose config runs no hosting offer, so
+    /// Hosting fails and says to restart the helper. The helper is then
+    /// restarted with both offers, and Hosting is turned on again, after
+    /// VMs was turned off (`vms_off_first`) or with VMs still on.
+    #[cfg(target_os = "linux")]
+    async fn hosting_after_a_helper_restart(tag: &str, vms_off_first: bool) {
+        let dir = temp_dir(tag);
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        let socket = dir.join("helper.sock");
+        let first = helper_on_socket(&dir, &socket, &[Offer::Vm]);
+        let host = HostConfig {
+            enabled: true,
+            backend: Some(Isolation::Gvisor),
+            helper: Some(socket.clone()),
+            ..Default::default()
+        };
+        let cfg = offer_config::Offers { vm: host.clone(), hosting: host, ..Default::default() };
+        let offers = Offers::new();
+        let rt = OfferRuntime::start(&cfg, inference(&dir, &[]), &dir, offers.clone());
+        let switch = switch(&offers).await;
+        assert!(running(&offers.state(Offer::Vm)), "{:?}", offers.state(Offer::Vm));
+        let failed = offers.state(Offer::Hosting);
+        assert!(failed.detail().unwrap().contains("restart it: sudo systemctl restart"), "{failed:?}");
+
+        first.abort();
+        let _ = first.await;
+        let second = helper_on_socket(&dir, &socket, &[Offer::Vm, Offer::Hosting]);
+        // The service's watch of the helper notices the restart.
+        tokio::time::sleep(HELPER_WATCH + Duration::from_secs(2)).await;
+        if vms_off_first {
+            switch.set(Offer::Vm, false).await.unwrap();
+        }
+        switch.set(Offer::Hosting, true).await.unwrap();
+        let hosting = offers.state(Offer::Hosting);
+        assert!(running(&hosting), "{hosting:?}");
+        rt.stop().await;
+        second.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_helpers_offers_are_used_while_another_host_offer_runs() {
+        hosting_after_a_helper_restart("helper-bounds", false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_helpers_offers_are_used_after_the_network_came_down() {
+        hosting_after_a_helper_restart("helper-bounds-down", true).await;
+    }
+
     /// Inference with the models `serve` lists, from a catalog of one model
     /// whose engine already runs at a loopback address, so nothing is
     /// fetched or started.
@@ -2662,6 +2744,57 @@ pub(crate) mod tests {
         assert_eq!(offers.ipfs().unwrap().pinner.limit(), 1_000_000_000);
         rt.stop().await;
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// IPFS is turned off and on again, while Kubo is still starting
+    /// (`slow`) or once it runs.
+    async fn ipfs_off_and_on(tag: &str, slow: bool) {
+        let data = temp_dir(tag);
+        if slow {
+            std::fs::write(data.join("hold-start"), "").unwrap();
+        }
+        let ipfs = IpfsConfig {
+            enabled: true,
+            kubo: Some(fake_ipfs()),
+            storage_gb: 1.0,
+            api_port: Some(free_port()),
+            gateway_port: Some(free_port()),
+            swarm_port: Some(free_port()),
+            ..Default::default()
+        };
+        let cfg = offer_config::Offers { ipfs, ..Default::default() };
+        let offers = Offers::new();
+        let rt = OfferRuntime::start(&cfg, inference(&data, &[]), &data, offers.clone());
+        let switch = switch(&offers).await;
+        if slow {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !data.join("held").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("Kubo is starting");
+        } else {
+            wait_for(&offers, Offer::Ipfs, running).await;
+        }
+        switch.set(Offer::Ipfs, false).await.unwrap();
+        assert_eq!(offers.state(Offer::Ipfs), OfferState::Off);
+        switch.set(Offer::Ipfs, true).await.unwrap();
+        let _ = std::fs::remove_file(data.join("hold-start"));
+        let state = wait_for(&offers, Offer::Ipfs, |s| running(s) || failed_state(s)).await;
+        assert!(running(&state), "{state:?}");
+        rt.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipfs_turned_off_during_a_slow_kubo_start_turns_on_again() {
+        ipfs_off_and_on("kubo-slow", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipfs_turned_off_once_kubo_runs_turns_on_again() {
+        ipfs_off_and_on("kubo-quick", false).await;
     }
 
     #[test]

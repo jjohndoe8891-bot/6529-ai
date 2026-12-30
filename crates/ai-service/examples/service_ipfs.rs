@@ -5,6 +5,8 @@
 //! 403 unless it carries a credential the config's `API.Authorizations`
 //! lists, when it lists any. Each daemon start appends a line to `starts`
 //! in the repository. Each `repo/gc` appends a line to `collections`.
+//! While a file `hold-start` is beside the repository, the daemon makes
+//! `held` there and waits before it listens, as a slow start would.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -52,6 +54,10 @@ fn daemon(repo: &Path) {
             .collect(),
         _ => vec![],
     };
+    while repo.with_file_name("hold-start").exists() {
+        std::fs::write(repo.with_file_name("held"), "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     // A busy port can make the supervisor retry before the daemon ever listens.
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => listener,
