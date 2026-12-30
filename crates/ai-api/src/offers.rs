@@ -2617,8 +2617,24 @@ impl HostOffer {
         egress: Option<&EgressOffer>,
         reason: Option<String>,
     ) -> Result<SuspendedSession, HostFail> {
+        self.suspend_checked(id, ipfs, egress, reason, None).await
+    }
+
+    pub(crate) async fn suspend_checked(
+        &self,
+        id: &SessionId,
+        ipfs: Option<&IpfsOffer>,
+        egress: Option<&EgressOffer>,
+        reason: Option<String>,
+        retry_deadline: Option<u64>,
+    ) -> Result<SuspendedSession, HostFail> {
         let live = self.live(id)?;
         let mut live = live.write().await;
+        if let Some(deadline) = retry_deadline {
+            if live.ends_ms != Some(deadline) || live.session.state() != SessionState::Stopped {
+                return Err(HostFail::Invalid("no stopped session with that deadline".into()));
+            }
+        }
         if let Some(r) = &live.remote {
             // Refused before the stop when there's no room left at all.
             if lock(&self.owners).used_by(&r.requester) >= r.checkpoint_bytes_each {
