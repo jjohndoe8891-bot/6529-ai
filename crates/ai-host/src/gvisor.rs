@@ -1271,4 +1271,60 @@ mod tests {
         let err = b.start(&spec.id).await.unwrap_err();
         assert!(err.to_string().contains("not supported on this OS"), "{err}");
     }
+
+    /// The names `ip netns` keeps, as its own files in /run/netns: an add
+    /// of one that is there fails, and any other command works.
+    #[cfg(target_os = "linux")]
+    struct NetnsNames(std::sync::Mutex<std::collections::BTreeSet<String>>);
+
+    #[cfg(target_os = "linux")]
+    impl Runner for NetnsNames {
+        fn run<'a>(
+            &'a self,
+            cmd: &'a HostCommand,
+            _: &'a [u8],
+            _: Option<std::time::Duration>,
+        ) -> crate::BoxFuture<'a, std::io::Result<crate::runner::CommandOutput>> {
+            let line = cmd.shell_line();
+            let mut names = self.0.lock().unwrap();
+            let failed = match line.split_once("ip netns ").and_then(|(_, rest)| rest.split_once(' ')) {
+                Some(("add", name)) if !names.insert(name.into()) => {
+                    format!("Cannot create namespace file \"/run/netns/{name}\": File exists")
+                }
+                Some(("del", name)) if !names.remove(name) => {
+                    format!("Cannot remove namespace file \"/run/netns/{name}\": No such file or directory")
+                }
+                _ => String::new(),
+            };
+            let code = Some(if failed.is_empty() { 0 } else { 1 });
+            let out = crate::runner::CommandOutput { code, stderr: failed.into_bytes(), ..Default::default() };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    /// Creates a session in slot 3 where `ip netns` has the names `left`.
+    #[cfg(target_os = "linux")]
+    async fn create_beside(tag: &str, left: &[&str]) -> Result<(), String> {
+        use crate::backend::Backend;
+        let dir = std::env::temp_dir().join(format!("ai-host-netns-{tag}-{}", std::process::id()));
+        let config = GvisorConfig { sessions_dir: dir.to_string_lossy().into_owned(), ..GvisorConfig::default() };
+        let names = NetnsNames(std::sync::Mutex::new(left.iter().map(|n| n.to_string()).collect()));
+        let b = GvisorBackend::new(config, names);
+        let net = SessionNet::for_index(SessionRange::DEFAULT, 3, DEFAULT_PROXY);
+        let made = b.create(&crate::fixtures::spec(), &net, None).await.map_err(|e| e.to_string());
+        std::fs::remove_dir_all(&dir).unwrap();
+        made
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_session_starts_in_a_slot_whose_network_name_a_killed_run_left() {
+        assert_eq!(create_beside("left", &["ai6529-3"]).await, Ok(()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_session_starts_in_a_slot_with_no_network_name_left() {
+        assert_eq!(create_beside("none", &["ai6529-4"]).await, Ok(()));
+    }
 }

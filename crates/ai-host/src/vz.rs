@@ -1260,4 +1260,107 @@ mod unix_tests {
         assert!(e.to_string().contains("over the 103 macOS takes"), "{e}");
         let _ = std::fs::remove_dir_all(&s.root);
     }
+
+    /// The root image a wake's runner config names, by its contents, for a
+    /// session that started from 'guest 1' and sleeps, once the images
+    /// folder holds `now` at that path. The runner is no program, so nothing
+    /// runs: the sleep's record is written by hand. Not on a Mac, where a
+    /// wake needs an unlocked screen.
+    #[cfg(not(target_os = "macos"))]
+    async fn woken_with(tag: &str, now: &str) -> String {
+        let s = setup(tag, "Image");
+        std::fs::write(&s.image, "guest 1").unwrap();
+        let runner = s.root.join("Image").to_string_lossy().into_owned();
+        let b = VzBackend::new(VzConfig { runner, ..s.backend.config().clone() }, Arc::new(NoEgress));
+        let a = SessionSpec { sleepable: true, ..spec("vz-w", &s.image) };
+        b.create(&a, &net(0), None).await.unwrap();
+        b.start(&a.id).await.unwrap_err();
+        let p = b.config().paths(&a.id, &net(0));
+        let info = crate::backend::SleepInfo {
+            generation: 1,
+            slept_ms: 0,
+            disk_bytes: 0,
+            memory_bytes: 0,
+            memory_kept_bytes: 0,
+            took_ms: 0,
+        };
+        let record = crate::backend::SleepRecord {
+            format: 1,
+            backend: "vz".into(),
+            spec: a.clone(),
+            net: net(0),
+            info,
+            woken_ms: None,
+            layout: 0,
+        };
+        crate::sleep::write_record(&p.session_paths(), &record).unwrap();
+        // As the service puts a new guest's image in the images folder.
+        std::fs::write(s.root.join("new"), now).unwrap();
+        std::fs::rename(s.root.join("new"), &s.image).unwrap();
+        b.wake(&a.id, 1).await.unwrap_err();
+        let config: VmConfig = serde_json::from_slice(&std::fs::read(&p.config).unwrap()).unwrap();
+        assert!(config.restore_file.ends_with("sleep-1.vzstate"), "{config:?}");
+        let image = std::fs::read_to_string(config.root_image).unwrap();
+        std::fs::remove_dir_all(&s.root).unwrap();
+        image
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn a_mac_vm_wakes_on_the_image_it_slept_with_after_a_new_one_took_its_place() {
+        assert_eq!(woken_with("wake-new", "guest 2").await, "guest 1");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn a_mac_vm_wakes_on_the_image_it_slept_with_when_it_is_put_there_again() {
+        assert_eq!(woken_with("wake-same", "guest 1").await, "guest 1");
+    }
+
+    /// Starts a session with the main process `argv`, puts it to sleep and
+    /// wakes it: why it didn't sleep, or what a command in it then prints.
+    /// Not on a Mac, where both need an unlocked screen.
+    #[cfg(not(target_os = "macos"))]
+    async fn sleeps_and_wakes(tag: &str, argv: &[&str]) -> Result<String, String> {
+        let s = setup(tag, "Image");
+        let b = &s.backend;
+        let mut a = SessionSpec { sleepable: true, ..spec("vz-s", &s.image) };
+        a.process.argv = argv.iter().map(|a| a.to_string()).collect();
+        b.create(&a, &net(0), None).await.unwrap();
+        b.start(&a.id).await.unwrap();
+        let slept = b.sleep(&a.id).await.map_err(|e| e.to_string());
+        let out = match &slept {
+            Ok(info) => {
+                assert_eq!(b.status(&a.id).await.unwrap(), GuestStatus::Asleep);
+                // By the service as it starts again. The stand-in's new
+                // agent knows no main process, as a guest whose own didn't
+                // start.
+                let b = VzBackend::new(b.config().clone(), Arc::new(NoEgress));
+                b.wake(&a.id, info.generation).await.unwrap();
+                if argv[0].starts_with("/nowhere") {
+                    assert_eq!(b.status(&a.id).await.unwrap(), GuestStatus::Exited(None));
+                }
+                let out = b.exec(&a.id, &sh("echo awake")).await.unwrap().stdout;
+                b.stop(&a.id).await.unwrap();
+                out
+            }
+            Err(_) => Vec::new(),
+        };
+        b.destroy(&a.id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&s.root);
+        slept.map(|_| String::from_utf8(out).unwrap())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_whose_main_process_didnt_start_sleeps_and_wakes() {
+        assert_eq!(sleeps_and_wakes("s-none", &["/nowhere/program"]).await.as_deref(), Ok("awake\n"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_whose_main_process_ran_sleeps_and_wakes() {
+        assert_eq!(sleeps_and_wakes("s-runs", &["sleep", "60"]).await.as_deref(), Ok("awake\n"));
+        assert_eq!(sleeps_and_wakes("s-ended", &["true"]).await.as_deref(), Ok("awake\n"));
+    }
 }

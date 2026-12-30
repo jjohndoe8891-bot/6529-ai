@@ -1764,6 +1764,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A model of 20 heads with its files in `tmp`, each name after
+    /// `prefix`, and the folder its engine reads.
+    #[cfg(unix)]
+    fn a_model_of_20_heads(engine: &str, prefix: &str, tmp: &Path) -> (Catalog, PathBuf) {
+        let _ = std::fs::remove_dir_all(tmp);
+        let models = tmp.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let mut text =
+            format!("[[model]]\nid = \"q\"\nengine = \"{engine}\"\nmodality = \"chat\"\nlicense = \"Apache-2.0\"\n");
+        let config = r#"{"num_hidden_layers":48,"num_attention_heads":20,"num_key_value_heads":4,"head_dim":128}"#;
+        for (name, role, bytes) in [
+            ("model.safetensors", "model", "x"),
+            ("config.json", "config", config),
+            ("tokenizer.json", "tokenizer", "{}"),
+        ] {
+            std::fs::write(models.join(format!("{prefix}{name}")), bytes).unwrap();
+            text += &format!(
+                "[[model.file]]\nname = \"{prefix}{name}\"\nrole = \"{role}\"\nurl = \"https://x/{name}\"\nsha256 = \"{}\"\nbytes = {}\n",
+                "a".repeat(64),
+                bytes.len()
+            );
+        }
+        let c = Catalog::parse(&text).unwrap();
+        let folder = hf_folder(c.get("q").unwrap(), &models, &tmp.join("work")).unwrap();
+        (c, folder)
+    }
+
+    /// The tensor-parallel size of that model on 8 GPUs, which its 20
+    /// heads don't split over.
+    #[cfg(unix)]
+    fn tensor_parallel_on_8_gpus(prefix: &str) -> Option<String> {
+        let tmp = std::env::temp_dir().join(format!("ai-engines-heads-{prefix}-{}", std::process::id()));
+        let (c, folder) = a_model_of_20_heads("vllm", prefix, &tmp);
+        let opts = ServeOptions { nvidia_gpus: vec![L40S; 8], ..ServeOptions::default() };
+        let l = launch_for(c.get("q").unwrap(), &folder, &opts, &bins(), 1).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        after(&l.args, "--tensor-parallel-size").map(str::to_string)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vllm_splits_a_model_read_through_links_as_its_heads_allow() {
+        assert_eq!(tensor_parallel_on_8_gpus("safetensors__").as_deref(), Some("4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vllm_splits_a_model_read_where_it_is_as_its_heads_allow() {
+        assert_eq!(tensor_parallel_on_8_gpus("").as_deref(), Some("4"));
+    }
+
+    /// launch_for gives MLX a command line on such a Mac alone.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn mlx_sizes_its_prompt_caches_by_the_config_it_reads_through_links() {
+        for prefix in ["", "mlx__"] {
+            let tmp = std::env::temp_dir().join(format!("ai-engines-mlx-{prefix}-{}", std::process::id()));
+            let (c, folder) = a_model_of_20_heads("mlx", prefix, &tmp);
+            let l = launch_for(c.get("q").unwrap(), &folder, &ServeOptions::default(), &bins(), 1).unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
+            // 48 layers of 4 heads of 128 keys and values, in 16 bits.
+            let want = (16_384 + 4 * 256) * (48 * 2 * 4 * 128) * 2u64;
+            assert_eq!(after(&l.args, "--prompt-cache-bytes"), Some(want.to_string().as_str()), "{prefix}");
+        }
+    }
+
     #[test]
     fn vllm_without_its_program_is_an_error() {
         let c = vllm_catalog();
@@ -1852,6 +1918,33 @@ mod tests {
         let l = launch_for(qwen, Path::new("/m"), &four, &bins(), 1).unwrap();
         assert_eq!(after(&l.args, "-c"), Some("16384"));
         assert!(!l.args.contains(&"-np".to_string()));
+    }
+
+    /// The tokens one request may take of a llama-server with 8 slots
+    /// sized from the room, as its command line says: the per-slot limit,
+    /// else its whole cache.
+    fn one_request_of_8_sized_slots(opts: ServeOptions) -> Option<u32> {
+        let c = catalog();
+        let opts = ServeOptions { slots: Some(8), ..opts };
+        let l = launch_for(c.get("qwen").unwrap(), Path::new("/m"), &opts, &bins(), 1).unwrap();
+        assert_eq!(after(&l.args, "-np"), Some("8"));
+        let cache = last_value(l.args.iter(), &["-c", "--ctx-size"]);
+        last_value(l.args.iter(), &["--kv-unified-per-slot"]).or(cache)?.parse().ok()
+    }
+
+    #[test]
+    fn a_context_set_in_the_configs_args_is_what_a_request_gets_with_sized_slots() {
+        for args in [["-c", "65536"], ["--ctx-size", "65536"], ["-c", "8192"], ["-c", "0"]] {
+            let opts = ServeOptions { args: args.map(String::from).to_vec(), ..ServeOptions::default() };
+            assert_eq!(one_request_of_8_sized_slots(opts), args[1].parse().ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_context_set_by_the_configs_context_is_what_a_request_gets_with_sized_slots() {
+        let opts = ServeOptions { context: Some(65_536), ..ServeOptions::default() };
+        assert_eq!(one_request_of_8_sized_slots(opts), Some(65_536));
+        assert_eq!(one_request_of_8_sized_slots(ServeOptions::default()), Some(CHAT_CONTEXT));
     }
 
     #[test]

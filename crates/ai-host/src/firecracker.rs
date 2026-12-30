@@ -2228,6 +2228,177 @@ mod linux {
             self.core.drain_pool().await;
         }
     }
+
+    #[cfg(test)]
+    mod shared_folder_tests {
+        use super::*;
+        use crate::net::{SessionRange, DEFAULT_PROXY};
+        use crate::runner::fake::FakeRunner;
+
+        /// The backends of two offers that share a sessions folder and
+        /// differ in their Firecracker, and what a session of each asks for.
+        struct Offers {
+            dir: String,
+            one: FirecrackerBackend<FakeRunner>,
+            other: FirecrackerBackend<FakeRunner>,
+            spec: SessionSpec,
+            net: SessionNet,
+        }
+
+        impl Offers {
+            /// The first offer has its template on disk and in use.
+            fn new(tag: &str) -> Offers {
+                let dir = std::env::temp_dir().join(format!("ai-host-shared-{tag}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let dir = dir.to_string_lossy().into_owned();
+                for f in ["image.ext4", "image-2.ext4", "vmlinux", "firecracker-1", "firecracker-2"] {
+                    std::fs::write(format!("{dir}/{f}"), f).unwrap();
+                }
+                let mut spec: SessionSpec = crate::fixtures::spec();
+                spec.image.path = format!("{dir}/image.ext4");
+                let backend = |firecracker: &str| {
+                    let config = FirecrackerConfig {
+                        firecracker: format!("{dir}/{firecracker}"),
+                        kernel: format!("{dir}/vmlinux"),
+                        sessions_dir: format!("{dir}/sessions"),
+                        snapshots: SnapshotConfig {
+                            enabled: true,
+                            warm_pool: 0,
+                            shapes: vec![template::Shape::of(&spec.limits)],
+                        },
+                        ..FirecrackerConfig::default()
+                    };
+                    FirecrackerBackend::new(config, FakeRunner::default())
+                };
+                let (one, other) = (backend("firecracker-1"), backend("firecracker-2"));
+                let net = SessionNet::for_index(SessionRange::DEFAULT, 0, DEFAULT_PROXY);
+                let key = templates().key(&one.core.config, &spec, &net.proxy.to_string()).unwrap();
+                let at = format!("{}/{}", one.core.config.templates_dir(), key.id());
+                std::fs::create_dir_all(&at).unwrap();
+                std::fs::write(format!("{at}/{}", template::KEY_FILE), serde_json::to_vec(&key).unwrap()).unwrap();
+                for f in [template::STATE, template::MEMORY] {
+                    std::fs::write(format!("{at}/{f}"), f).unwrap();
+                }
+                Offers { dir, one, other, spec, net }
+            }
+
+            /// Whether the template the first offer's next session starts
+            /// from is on the disk.
+            fn first_has_its_template(&self) -> bool {
+                let t = self.one.core.template_for(&self.spec, &self.net).expect("a template in use");
+                Path::new(&t.state()).is_file() && Path::new(&t.memory()).is_file()
+            }
+
+            /// The other offer builds its template. Its stand-in for
+            /// Firecracker isn't a program, so no VM starts.
+            async fn other_builds(&self) {
+                self.other.prepare_template(&self.spec, &self.net).await.unwrap_err();
+            }
+        }
+
+        impl Drop for Offers {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        #[tokio::test]
+        async fn an_offer_keeps_the_template_another_offer_uses_for_the_same_image() {
+            let o = Offers::new("same-image");
+            assert!(o.first_has_its_template());
+            o.other_builds().await;
+            assert!(o.first_has_its_template(), "deleted while its offer still starts sessions from it");
+        }
+
+        #[tokio::test]
+        async fn an_offer_keeps_the_template_another_offer_uses_for_another_image() {
+            let mut o = Offers::new("other-image");
+            assert!(o.first_has_its_template());
+            let first = std::mem::replace(&mut o.spec.image.path, format!("{}/image-2.ext4", o.dir));
+            o.other_builds().await;
+            o.spec.image.path = first;
+            assert!(o.first_has_its_template());
+        }
+
+        #[tokio::test]
+        async fn a_template_of_a_replaced_image_goes_though_this_run_used_it() {
+            let o = Offers::new("replaced");
+            let old = o.one.core.template_for(&o.spec, &o.net).unwrap();
+            std::fs::write(&o.spec.image.path, "a newer image").unwrap();
+            o.other_builds().await;
+            assert!(!Path::new(&old.dir).exists());
+        }
+    }
+
+    #[cfg(test)]
+    mod wake_image_tests {
+        use super::*;
+        use crate::net::{SessionRange, DEFAULT_PROXY};
+        use crate::runner::fake::FakeRunner;
+
+        /// The image a woken VM gets, for a session that started from
+        /// 'guest 1' and sleeps, once the images folder holds `now` at that
+        /// path. The stand-in for Firecracker ends at once, so nothing runs:
+        /// the sleep's record is written by hand.
+        async fn woken_with(tag: &str, now: &str) -> String {
+            let dir = std::env::temp_dir().join(format!("ai-host-wake-image-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = dir.to_string_lossy().into_owned();
+            let mut spec: SessionSpec = crate::fixtures::spec();
+            spec.image.path = format!("{dir}/guest.ext4");
+            std::fs::write(&spec.image.path, "guest 1").unwrap();
+            let config = FirecrackerConfig {
+                firecracker: "/bin/false".into(),
+                sessions_dir: format!("{dir}/sessions"),
+                ..FirecrackerConfig::default()
+            };
+            let b = FirecrackerBackend::new(config, FakeRunner::default());
+            let net = SessionNet::for_index(SessionRange::DEFAULT, 0, DEFAULT_PROXY);
+            let s = Arc::new(b.new_session(spec.clone(), net.clone()));
+            std::fs::create_dir_all(&s.paths.dir).unwrap();
+            std::fs::write(&s.paths.workspace_image, "work").unwrap();
+            b.sessions.lock().unwrap().insert(spec.id.clone(), s.clone());
+            b.start(&spec.id).await.unwrap_err();
+
+            let info = SleepInfo {
+                generation: 1,
+                slept_ms: 0,
+                disk_bytes: 0,
+                memory_bytes: 0,
+                memory_kept_bytes: 0,
+                took_ms: 0,
+            };
+            let record = SleepRecord {
+                format: 1,
+                backend: "firecracker".into(),
+                spec: spec.clone(),
+                net,
+                info,
+                woken_ms: None,
+                layout: RELATIVE_LAYOUT,
+            };
+            write_record(&s.paths, &record).unwrap();
+            // As the service puts a new guest's image in the images folder.
+            std::fs::write(format!("{dir}/new"), now).unwrap();
+            std::fs::rename(format!("{dir}/new"), &spec.image.path).unwrap();
+            b.wake(&spec.id, 1).await.unwrap_err();
+            let image = std::fs::read_to_string(s.folder().path(ROOTFS)).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            image
+        }
+
+        #[tokio::test]
+        async fn a_session_wakes_on_the_image_it_slept_with_after_a_new_one_took_its_place() {
+            assert_eq!(woken_with("replaced", "guest 2").await, "guest 1");
+        }
+
+        #[tokio::test]
+        async fn a_session_wakes_on_the_image_it_slept_with_when_it_is_put_there_again() {
+            assert_eq!(woken_with("same", "guest 1").await, "guest 1");
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
