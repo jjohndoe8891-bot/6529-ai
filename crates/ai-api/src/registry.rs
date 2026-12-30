@@ -1009,7 +1009,7 @@ impl Registry {
                     KUBO_START_WAIT.as_secs()
                 );
             } else if answers {
-                let source = KuboSource::new(ipfs.client.clone(), self, &manifest)?;
+                let source = KuboSource::new(ipfs.client.clone(), self, &manifest, name)?;
                 // Without that block a read through Kubo would stall, and
                 // be tried again, before the gateways get their turn.
                 if !self.settings.gateways.is_empty() && !source.finds(&missing[0]).await {
@@ -1026,7 +1026,8 @@ impl Registry {
                     Ok(dir) => {
                         let pinned = self.pin(name, ipfs, &source, &missing).await;
                         drop(blocks);
-                        // A territory change may have missed the last pins.
+                        // A territory change, or the person taking the model out
+                        // of IPFS, may have missed the last pins.
                         let pinned = self.recheck(name, ipfs, &manifest).await.and(pinned);
                         self.set_status(name, |s| {
                             s.pinned = pinned.is_ok();
@@ -1114,14 +1115,25 @@ impl Registry {
         first.map_or(Ok(()), Err)
     }
 
-    /// Reads `manifest`'s license again, against the territory as it is
-    /// now, once `name`'s pins are taken. When it now excludes the
-    /// territory, every pin of the model goes, and Kubo collects garbage
-    /// once nothing it takes in keeps it waiting. The error, and the note,
-    /// say why.
+    /// Why `name`'s files stay out of Kubo as things are now, if they do:
+    /// the person took it out of IPFS, or its license excludes this
+    /// computer's territory from pinning.
+    fn kept_out(&self, name: &str, manifest: &Manifest) -> Option<String> {
+        if self.is_unshared(name) {
+            return Some("you took it out of IPFS, so its files stay out of Kubo".into());
+        }
+        match self.license_here(manifest, Use::Pin) {
+            LicenseHere::Excluded(why) => Some(format!("{why}, so its files stay out of Kubo")),
+            _ => None,
+        }
+    }
+
+    /// Asks again, once `name`'s pins are taken, whether its files stay out
+    /// of Kubo ([`Registry::kept_out`]). When they now do, every pin of the
+    /// model goes, and Kubo collects garbage once nothing it takes in keeps
+    /// it waiting. The error, and the note, say why.
     async fn recheck(&self, name: &str, ipfs: &IpfsOffer, manifest: &Manifest) -> Result<(), String> {
-        let LicenseHere::Excluded(why) = self.license_here(manifest, Use::Pin) else { return Ok(()) };
-        let why = format!("{why}, so its files stay out of Kubo");
+        let Some(why) = self.kept_out(name, manifest) else { return Ok(()) };
         self.withdraw_after_fetch(name, ipfs, &why).await;
         Err(why)
     }
@@ -1155,11 +1167,8 @@ impl Registry {
     /// when the manifest can't be read, which the fetch just did.
     async fn plan_adding(&self, name: &str, ipfs: Arc<IpfsOffer>) -> Option<Adding> {
         let (entry, manifest) = self.manifest(name, Some(&ipfs)).await.ok()?;
-        if self.is_unshared(name) {
-            return Some(Adding::Never("you took it out of IPFS, so its files stay out of Kubo".into()));
-        }
-        if let LicenseHere::Excluded(why) = self.license_here(&manifest, Use::Pin) {
-            return Some(Adding::Never(format!("{why}, so its files stay out of Kubo")));
+        if let Some(why) = self.kept_out(name, &manifest) {
+            return Some(Adding::Never(why));
         }
         let Some(max_links) = file_max_links(entry.cid_profile) else {
             return Some(Adding::Never(format!(
@@ -1623,8 +1632,8 @@ impl Counter {
 /// The local Kubo as a source of a model's files, by each file's CID.
 pub(crate) struct KuboSource<'a> {
     client: KuboClient,
-    /// The guest archive has no registry license.
-    model: Option<(&'a Registry, &'a Manifest)>,
+    /// The registry model and its name. The guest archive is none.
+    model: Option<(&'a Registry, &'a Manifest, &'a str)>,
     cids: HashMap<String, Cid>,
     /// The configured peers and the network's IPFS providers, dialed
     /// again before each file and each retry: a transfer that broke off
@@ -1633,21 +1642,19 @@ pub(crate) struct KuboSource<'a> {
 }
 
 impl<'a> KuboSource<'a> {
-    fn new(client: KuboClient, registry: &'a Registry, manifest: &'a Manifest) -> Result<Self, String> {
+    fn new(client: KuboClient, registry: &'a Registry, manifest: &'a Manifest, name: &'a str) -> Result<Self, String> {
         let mut cids = HashMap::new();
         for f in &manifest.files {
             cids.insert(f.path.clone(), Cid::from_str(&f.cid).map_err(|e| format!("{}: {e}", f.path))?);
         }
-        Ok(Self { client, cids, peers: registry.kubo_peers(), model: Some((registry, manifest)) })
+        Ok(Self { client, cids, peers: registry.kubo_peers(), model: Some((registry, manifest, name)) })
     }
 
-    fn check_license(&self) -> Result<(), FetchError> {
-        if let Some((registry, manifest)) = self.model {
-            if let LicenseHere::Excluded(why) = registry.license_here(manifest, Use::Pin) {
-                return Err(FetchError::SourceRefused(format!("{why}, so its files stay out of Kubo")));
-            }
+    fn check_allowed(&self) -> Result<(), FetchError> {
+        match self.model.and_then(|(registry, manifest, name)| registry.kept_out(name, manifest)) {
+            Some(why) => Err(FetchError::SourceRefused(why)),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// A source for files that aren't a registry model's, each named with
@@ -1660,7 +1667,7 @@ impl<'a> KuboSource<'a> {
     pub(crate) async fn finds(&self, file: &ModelFile) -> bool {
         let Some(cid) = self.cids.get(&file.name) else { return false };
         dial_peers(&self.client, &self.peers).await;
-        self.check_license().is_ok()
+        self.check_allowed().is_ok()
             && self.client.clone().with_timeout(KUBO_FIND_WAIT).block_stat(cid, false).await.is_ok()
     }
 }
@@ -1672,11 +1679,11 @@ impl StreamSource for KuboSource<'_> {
         offset: u64,
     ) -> ai_models::BoxFuture<'a, Result<Box<dyn ByteStream>, FetchError>> {
         Box::pin(async move {
-            self.check_license()?;
+            self.check_allowed()?;
             let cid =
                 self.cids.get(&file.name).ok_or_else(|| FetchError::Http(format!("Kubo: {} has no CID", file.name)))?;
             dial_peers(&self.client, &self.peers).await;
-            self.check_license()?;
+            self.check_allowed()?;
             let cat = self.client.cat_from(cid, offset).await.map_err(|e| FetchError::Http(format!("Kubo: {e}")))?;
             Ok(Box::new(KuboStream(cat)) as Box<dyn ByteStream>)
         })
