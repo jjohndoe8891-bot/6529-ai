@@ -69,6 +69,15 @@ pub trait OfferSwitch: Send + Sync {
     /// offer's state says how the start goes. An error means the choice
     /// could not be kept, and the offer was left as it was.
     fn set(&self, offer: Offer, on: bool) -> SwitchFuture<'_>;
+
+    /// Apply a change to announcing. The service can restart Kubo under
+    /// one lock without temporarily saving the offer as disabled.
+    fn restart_ipfs(&self) -> SwitchFuture<'_> {
+        Box::pin(async move {
+            self.set(Offer::Ipfs, false).await?;
+            self.set(Offer::Ipfs, true).await
+        })
+    }
 }
 
 /// Every offer's state and running pieces. All start off.

@@ -438,13 +438,10 @@ async fn settings(req: Request<Incoming>, ctx: &Ctx) -> Reply {
     if ipfs.as_ref().is_some_and(|i| i.announce != announcing) {
         // Kubo reads whether it announces from its config at start.
         if let Some(switch) = ctx.state.offers.switch() {
-            switch
-                .set(Offer::Ipfs, false)
+            // Finish both halves of the restart even after a disconnect.
+            tokio::spawn(async move { switch.restart_ipfs().await })
                 .await
-                .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))?;
-            switch
-                .set(Offer::Ipfs, true)
-                .await
+                .unwrap_or_else(|e| Err(format!("IPFS restart stopped: {e}")))
                 .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))?;
         }
     }

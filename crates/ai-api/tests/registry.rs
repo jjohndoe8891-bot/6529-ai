@@ -1844,6 +1844,76 @@ async fn a_model_that_does_not_fit_stays_out_whole_and_the_page_says_why() {
 }
 
 #[tokio::test]
+async fn switch_lifetime_announce_disconnect() {
+    tokio::time::timeout(Duration::from_secs(10), announce_request(true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn switch_lifetime_announce_connected() {
+    tokio::time::timeout(Duration::from_secs(10), announce_request(false)).await.unwrap();
+}
+
+async fn announce_request(disconnect: bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[derive(Default)]
+    struct Paused {
+        calls: Mutex<Vec<bool>>,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+        on: tokio::sync::Notify,
+    }
+    impl ai_api::offers::OfferSwitch for Paused {
+        fn set(&self, offer: ai_types::Offer, on: bool) -> ai_api::offers::SwitchFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(offer, ai_types::Offer::Ipfs);
+                self.calls.lock().unwrap().push(on);
+                if on {
+                    self.on.notify_one();
+                } else {
+                    self.entered.notify_one();
+                    self.resume.notified().await;
+                }
+                Ok(())
+            })
+        }
+    }
+    let f = Fixture::new();
+    let addr = kubo(Arc::new(Mutex::new(KuboState::default()))).await;
+    let env = setup(
+        &format!("announce-{disconnect}"),
+        IndexRef::Cid(f.index_cid.clone()),
+        vec![gateway(gateway_with(&f)).await],
+    )
+    .await;
+    env.offers.set_ipfs(Some(ipfs_offer(addr, 10_000_000)));
+    let switch = Arc::new(Paused::default());
+    env.offers.set_switch(Some(switch.clone()));
+    let address = env.api.trim_start_matches("http://");
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let body = json!({"announce":true}).to_string();
+    let req = format!("POST /ai/v1/ipfs/settings HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {OWNER}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    socket.write_all(req.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::select! {
+        _ = switch.entered.notified() => (),
+        _ = socket.read_to_end(&mut reply) => panic!("{}", String::from_utf8_lossy(&reply)),
+    }
+    assert_eq!(ipfs_file(&env)["announce"], true);
+    if disconnect {
+        socket.shutdown().await.unwrap();
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.is_empty());
+    }
+    switch.resume.notify_one();
+    if !disconnect {
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), switch.on.notified()).await;
+    assert_eq!(*switch.calls.lock().unwrap(), [false, true]);
+}
+
+#[tokio::test]
 async fn the_page_sets_the_limit_and_announcing_and_takes_a_model_out_and_back() {
     let f = Fixture::new();
     let k = Arc::new(Mutex::new(KuboState { blocks: f.blocks.clone(), ..KuboState::default() }));
