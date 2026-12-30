@@ -241,7 +241,13 @@ fn translated_stream(
         let key = t.key.clone();
         let mut s = anthropic::Stream::new(now(), include_usage, move |m: &str| redact(m, &key)).with_turns(turns);
         loop {
-            let out = match resp.chunk().await {
+            // Not every event makes a chunk, so a failed send alone would
+            // miss a client that left while the model thinks.
+            let read = tokio::select! {
+                r = resp.chunk() => r,
+                () = tx.closed() => return,
+            };
+            let out = match read {
                 Ok(Some(c)) => s.push(&c),
                 Ok(None) => s.end(),
                 Err(e) => {

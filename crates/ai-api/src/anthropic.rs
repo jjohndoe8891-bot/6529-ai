@@ -601,15 +601,23 @@ impl Stream {
             }
             "content_block_stop" => {
                 let index = v.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let mut no_input = false;
                 if let Some(b) = self.block(index) {
                     if b.get("type").and_then(Value::as_str) == Some("tool_use") {
                         let text = b.get("input").and_then(Value::as_str).unwrap_or("").to_string();
-                        b["input"] = if text.trim().is_empty() {
+                        no_input = text.trim().is_empty();
+                        b["input"] = if no_input {
                             json!({})
                         } else {
                             serde_json::from_str(&text).unwrap_or_else(|_| json!({}))
                         };
                     }
+                }
+                // OpenAI's arguments are JSON, so a call without any has an
+                // empty object, as in a whole reply.
+                if let Some(&(_, n)) = self.call_index.iter().find(|(i, _)| no_input && *i == index) {
+                    let call = json!({"index": n, "function": {"arguments": "{}"}});
+                    out.push(self.chunk(json!({"tool_calls": [call]}), None));
                 }
             }
             "message_delta" => {
@@ -986,5 +994,47 @@ mod tests {
             ])
         );
         assert!(turns.recall(&["other".to_string()]).is_none());
+    }
+
+    /// The arguments of each streamed call, joined as a client joins them.
+    /// Each of `calls` is the pieces of one tool's input.
+    fn streamed_arguments(calls: &[&[&str]]) -> Vec<String> {
+        let mut sent = vec![json!({"type": "message_start", "message": {"id": "msg_1", "model": "model-x"}})];
+        for (i, pieces) in calls.iter().enumerate() {
+            let block = json!({"type": "tool_use", "id": format!("toolu_{i}"), "name": "clock", "input": {}});
+            sent.push(json!({"type": "content_block_start", "index": i, "content_block": block}));
+            for p in *pieces {
+                let delta = json!({"type": "input_json_delta", "partial_json": p});
+                sent.push(json!({"type": "content_block_delta", "index": i, "delta": delta}));
+            }
+            sent.push(json!({"type": "content_block_stop", "index": i}));
+        }
+        sent.push(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}));
+        sent.push(json!({"type": "message_stop"}));
+        let mut s = Stream::new(9, false, str::to_string);
+        let mut joined = vec![String::new(); calls.len()];
+        for c in events(&sent.iter().flat_map(|v| s.push(&sse(v))).collect::<Vec<_>>()) {
+            for call in c["choices"][0]["delta"]["tool_calls"].as_array().into_iter().flatten() {
+                let i = usize::try_from(call["index"].as_u64().unwrap()).unwrap();
+                joined[i].push_str(call["function"]["arguments"].as_str().unwrap());
+            }
+        }
+        assert!(s.is_done());
+        joined
+    }
+
+    #[test]
+    fn a_streamed_call_without_arguments_gives_an_empty_object() {
+        // One empty piece, or none at all, beside a call that has some.
+        assert_eq!(streamed_arguments(&[&[""], &["{\"zone\":", "\"UTC\"}"], &[]]), ["{}", "{\"zone\":\"UTC\"}", "{}"]);
+    }
+
+    #[test]
+    fn a_whole_call_without_arguments_gives_an_empty_object() {
+        let call = json!({"type": "tool_use", "id": "toolu_0", "name": "clock", "input": {}});
+        let r = reply(&json!({"content": [call], "stop_reason": "tool_use"}), 7, None);
+        assert_eq!(r["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{}");
+        // And a streamed call with arguments gives them as they came.
+        assert_eq!(streamed_arguments(&[&["{\"zone\":", "\"UTC\"}"]]), ["{\"zone\":\"UTC\"}"]);
     }
 }

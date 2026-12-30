@@ -105,13 +105,13 @@ pub fn session_of(chat: &str) -> Result<SessionId, RunError> {
     SessionId::new(&format!("chat-{}", clean.to_ascii_lowercase())).map_err(|e| RunError::Invalid(e.to_string()))
 }
 
-/// Up to [`MAX_OUTPUT_BYTES`] of an output: the first half and the last
-/// half of a longer one, and whether it was cut.
-fn keep(bytes: &[u8]) -> (String, bool) {
-    if bytes.len() <= MAX_OUTPUT_BYTES {
+/// Up to `most` bytes of an output: the first half and the last half of a
+/// longer one, and whether it was cut.
+fn keep(bytes: &[u8], most: usize) -> (String, bool) {
+    if bytes.len() <= most {
         return (String::from_utf8_lossy(bytes).into_owned(), false);
     }
-    let half = MAX_OUTPUT_BYTES / 2;
+    let half = most / 2;
     let left = bytes.len() - 2 * half;
     let text = format!(
         "{}\n[... {left} bytes left out ...]\n{}",
@@ -194,6 +194,18 @@ impl Runs {
         body: RunBody,
         hosts: &[String],
     ) -> Result<RunReply, RunError> {
+        self.run_keeping(offers, body, hosts, MAX_OUTPUT_BYTES).await
+    }
+
+    /// [`Runs::run`], keeping up to `most` bytes of each output: for a run
+    /// whose output this service reads itself.
+    pub(crate) async fn run_keeping(
+        self: &Arc<Self>,
+        offers: &Arc<Offers>,
+        body: RunBody,
+        hosts: &[String],
+        most: usize,
+    ) -> Result<RunReply, RunError> {
         let argv = command(&body.language)?;
         if body.code.trim().is_empty() {
             return Err(RunError::Invalid("the code is empty".into()));
@@ -233,8 +245,8 @@ impl Runs {
             h.last = Instant::now();
         }
         let millis = started.elapsed().as_millis() as u64;
-        let (stdout, cut_out) = keep(&out.stdout);
-        let (stderr, cut_err) = keep(&out.stderr);
+        let (stdout, cut_out) = keep(&out.stdout, most);
+        let (stderr, cut_err) = keep(&out.stderr, most);
         let code = out.code.map_or("none".to_string(), |c| c.to_string());
         let quoted = format!(
             "Exit code: {code}\nStandard output:\n{}\nStandard error:\n{}",
@@ -383,10 +395,10 @@ mod tests {
 
     #[test]
     fn a_long_output_keeps_its_start_and_its_end() {
-        assert_eq!(keep(b"short"), ("short".to_string(), false));
+        assert_eq!(keep(b"short", MAX_OUTPUT_BYTES), ("short".to_string(), false));
         let mut long = vec![b'a'; MAX_OUTPUT_BYTES];
         long.extend(vec![b'z'; 100]);
-        let (text, cut) = keep(&long);
+        let (text, cut) = keep(&long, MAX_OUTPUT_BYTES);
         assert!(cut);
         assert!(text.starts_with(&"a".repeat(100)));
         assert!(text.ends_with(&"z".repeat(100)));

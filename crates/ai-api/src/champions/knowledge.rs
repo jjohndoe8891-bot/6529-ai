@@ -359,16 +359,19 @@ impl StoreDir {
         Ok(path)
     }
 
-    /// Adds each file not on IPFS yet, sealed in an encrypted store.
+    /// Adds each file the last version, of `published_ms`, doesn't hold,
+    /// sealed in an encrypted store. A newer file is added again even with
+    /// a CID: no version pins it, so a cleanup of IPFS may have dropped it.
     async fn add_files(
         &self,
         blocks: &dyn Blocks,
         champion: &Address,
         key: Option<&[u8; 32]>,
         index: u8,
+        published_ms: u64,
         files: &mut [FileEntry],
     ) -> Result<(), String> {
-        for f in files.iter_mut().filter(|f| f.cid.is_none()) {
+        for f in files.iter_mut().filter(|f| f.cid.is_none() || f.added_ms > published_ms) {
             let plain = self.read(&f.path)?;
             let stored = match key {
                 Some(k) => seal(k, champion, index, &f.path, &plain)?,
@@ -497,22 +500,22 @@ pub async fn publish(
         (true, k) => k,
         (false, _) => None,
     };
-    let index = book.index;
+    let (index, last) = (book.index, book.published_ms);
     let mut docs = std::mem::take(&mut book.docs);
     let mut raw = std::mem::take(&mut book.raw);
     let mut log = std::mem::take(&mut book.log);
     let r = async {
-        sd.add_files(blocks, champion, key, index, &mut docs).await?;
-        sd.add_files(blocks, champion, key, index, &mut raw).await?;
-        sd.add_files(blocks, champion, key, index, &mut log).await?;
+        sd.add_files(blocks, champion, key, index, last, &mut docs).await?;
+        sd.add_files(blocks, champion, key, index, last, &mut raw).await?;
+        sd.add_files(blocks, champion, key, index, last, &mut log).await?;
         Ok::<(), String>(())
     }
     .await;
     book.docs = docs;
     book.raw = raw;
     book.log = log;
-    // The CIDs found so far are kept, so a retry adds only the rest.
-    sd.save(book)?;
+    // The book is written once the root is pinned: until then nothing on
+    // IPFS holds the new files, so a retry adds them again.
     r?;
     let version = book.version + 1;
     let man = manifest(book, champion, version, sources, None);
@@ -569,6 +572,8 @@ pub(crate) mod tests {
         pub files: Mutex<BTreeMap<String, Vec<u8>>>,
         pub dirs: Mutex<BTreeMap<String, Vec<u8>>>,
         pub pins: Mutex<BTreeSet<String>>,
+        /// No pin fits under the storage limit.
+        pub full: Mutex<bool>,
     }
 
     impl Blocks for MemBlocks {
@@ -588,6 +593,12 @@ pub(crate) mod tests {
         }
         fn pin<'a>(&'a self, cid: Cid, _by: &'a str) -> BoxFut<'a, Result<(), String>> {
             Box::pin(async move {
+                if *self.full.lock().unwrap() {
+                    return Err("over the storage limit".into());
+                }
+                if !self.holds(&cid.to_string(), &mut BTreeSet::new()) {
+                    return Err("a block under the root was not found".into());
+                }
                 self.pins.lock().unwrap().insert(cid.to_string());
                 Ok(())
             })
@@ -601,6 +612,30 @@ pub(crate) mod tests {
     }
 
     impl MemBlocks {
+        /// Whether every block under `cid` is here; adds those that are to
+        /// `seen`.
+        fn holds(&self, cid: &str, seen: &mut BTreeSet<String>) -> bool {
+            seen.insert(cid.to_string());
+            let dir = self.dirs.lock().unwrap().get(cid).cloned();
+            match dir {
+                Some(d) => {
+                    let node = ai_storage::dagpb::decode(&d).unwrap();
+                    node.links.iter().filter(|l| !self.holds(&l.cid.to_string(), seen)).count() == 0
+                }
+                None => self.files.lock().unwrap().contains_key(cid),
+            }
+        }
+
+        /// Drops every block no pin holds, as Kubo's cleanup does.
+        fn clean_up(&self) {
+            let mut held = BTreeSet::new();
+            for p in self.pins.lock().unwrap().iter() {
+                self.holds(p, &mut held);
+            }
+            self.files.lock().unwrap().retain(|c, _| held.contains(c));
+            self.dirs.lock().unwrap().retain(|c, _| held.contains(c));
+        }
+
         /// The file at `path` under directory `root`.
         pub(crate) fn get(&self, root: &str, path: &str) -> Option<Vec<u8>> {
             let mut cid = root.to_string();
@@ -725,6 +760,78 @@ pub(crate) mod tests {
         sd.add_raw(&mut book, 1, &format!("input {}", MAX_RAW + 2), 0).unwrap();
         assert_eq!(book.raw.len(), before, "the same input is kept once");
         assert!(sd.add_doc(&mut book, "t", &"x".repeat(MAX_DOC_BYTES), vec![], 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Publishes a version, then fails to publish a second one for want of
+    /// room, and tries once more with room, after a cleanup of IPFS or not:
+    /// what the second version holds, or why it wasn't published. Each try
+    /// reads the store's book from disk, as each wake does.
+    async fn published_after_a_failure(tag: &str, encrypted: bool, clean_up: bool) -> Result<Vec<String>, String> {
+        let dir = temp(tag);
+        let sd = StoreDir::new(&dir, 0);
+        let (me, key, blocks) = (Address([7; 20]), encrypted.then_some([3u8; 32]), MemBlocks::default());
+        let add = |title: &str, now: u64| {
+            let mut book = sd.load(0, "notes", encrypted).unwrap();
+            sd.add_doc(&mut book, title, "Body.", vec![1], now).unwrap();
+            sd.save(&book).unwrap();
+        };
+        let sources = [src(1, true)];
+        let publish_at = |now: u64| {
+            let (sd, blocks, key, sources) = (&sd, &blocks, key.as_ref(), &sources);
+            async move {
+                let mut book = sd.load(0, "notes", encrypted).unwrap();
+                publish(sd, &mut book, blocks, &me, key, sources, now).await
+            }
+        };
+        add("First", 10);
+        publish_at(20).await.unwrap();
+        add("Second", 30);
+        *blocks.full.lock().unwrap() = true;
+        assert_eq!(publish_at(40).await.unwrap_err(), "over the storage limit");
+        *blocks.full.lock().unwrap() = false;
+        if clean_up {
+            blocks.clean_up();
+        }
+        let root = publish_at(50).await.map(|p| p.root.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        let read = |n: u32| {
+            let path = format!("docs/{n:04}.md");
+            let b = blocks.get(root.as_ref().unwrap(), &path).unwrap();
+            let b = key.map_or(b.clone(), |k| open(&k, &me, 0, &path, &b).unwrap());
+            String::from_utf8(b).unwrap().lines().next().unwrap().to_string()
+        };
+        root.clone().map(|_| vec![read(1), read(2)])
+    }
+
+    #[tokio::test]
+    async fn a_store_publishes_after_a_failure_and_a_cleanup_of_ipfs() {
+        for (tag, encrypted) in [("gc-public", false), ("gc-sealed", true)] {
+            let r = published_after_a_failure(tag, encrypted, true).await;
+            assert_eq!(r, Ok(vec!["# First".to_string(), "# Second".to_string()]), "{tag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_publishes_after_a_failure_with_no_cleanup() {
+        for (tag, encrypted) in [("full-public", false), ("full-sealed", true)] {
+            let r = published_after_a_failure(tag, encrypted, false).await;
+            assert_eq!(r, Ok(vec!["# First".to_string(), "# Second".to_string()]), "{tag}");
+        }
+    }
+
+    /// A book from before a file's CID was written only with its version:
+    /// the file has one, and IPFS no longer has the file.
+    #[tokio::test]
+    async fn a_file_newer_than_the_last_version_is_added_even_with_a_cid() {
+        let dir = temp("gc-old-book");
+        let sd = StoreDir::new(&dir, 0);
+        let mut book = sd.load(0, "notes", false).unwrap();
+        sd.add_doc(&mut book, "First", "Body.", vec![1], 10).unwrap();
+        book.docs[0].cid = Some(ai_storage::proof::cid_for(ai_storage::proof::RAW, b"# First\n\nBody.\n").to_string());
+        let blocks = MemBlocks::default();
+        let p = publish(&sd, &mut book, &blocks, &Address([7; 20]), None, &[src(1, true)], 20).await.unwrap();
+        assert!(blocks.get(&p.root.to_string(), "docs/0001.md").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

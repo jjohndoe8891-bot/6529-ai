@@ -333,10 +333,28 @@ impl EgressHost for NetworkEgress {
 
 // The VM host's side of the egress tunnel.
 
+/// The network that runs here now, which sessions' exits follow. A change
+/// of its settings stops it and starts another, while the sessions go on.
+#[derive(Default)]
+pub(crate) struct CurrentNet(Mutex<Option<Weak<Net>>>);
+
+impl CurrentNet {
+    /// Sets the network that runs now, or None while it is off.
+    pub(crate) fn set(&self, net: Option<&Arc<Net>>) {
+        *lock(&self.0) = Some(net.map(Arc::downgrade).unwrap_or_default());
+    }
+
+    /// The network that runs now, or `first` when nobody has set one.
+    pub(crate) fn or(&self, first: &Weak<Net>) -> Option<Arc<Net>> {
+        lock(&self.0).as_ref().unwrap_or(first).upgrade()
+    }
+}
+
 /// A session's exit: another provider's proxy, reached over the egress
 /// tunnel.
 pub struct NetExit {
     net: Weak<Net>,
+    current: Arc<CurrentNet>,
     peer: PeerId,
     session: String,
     policy: Value,
@@ -345,7 +363,21 @@ pub struct NetExit {
 
 impl NetExit {
     pub fn new(net: &Arc<Net>, peer: PeerId, session: &str, policy: Value) -> NetExit {
-        NetExit { net: Arc::downgrade(net), peer, session: session.to_string(), policy, name: peer.to_string() }
+        NetExit {
+            net: Arc::downgrade(net),
+            current: Arc::default(),
+            peer,
+            session: session.to_string(),
+            policy,
+            name: peer.to_string(),
+        }
+    }
+
+    /// Goes through the network `current` holds, so the exit outlasts a
+    /// restart of the network.
+    pub(crate) fn following(mut self, current: Arc<CurrentNet>) -> NetExit {
+        self.current = current;
+        self
     }
 }
 
@@ -369,13 +401,14 @@ impl Exit for NetExit {
     fn connect<'a>(&'a self, host: &'a str, port: u16) -> ExitFuture<'a> {
         Box::pin(async move {
             let net = self
-                .net
-                .upgrade()
+                .current
+                .or(&self.net)
                 .ok_or_else(|| ConnectError { status: 502, message: "the network is off on this computer".into() })?;
             let first = net.egress_connect(self.peer, &self.session, host, port).await;
             let io = match first {
                 // The provider's internet access offer started again since
-                // the tunnel opened: open it again, once.
+                // the tunnel opened, or the network here did, under another
+                // peer ID: open it again, once.
                 Err(RemoteError::Failed { status: Some(ai_net::egress::STATUS_NOT_OPEN), .. }) => {
                     net.egress_open(self.peer, &self.session, self.policy.clone()).await.map_err(connect_error)?;
                     net.egress_connect(self.peer, &self.session, host, port).await.map_err(connect_error)?

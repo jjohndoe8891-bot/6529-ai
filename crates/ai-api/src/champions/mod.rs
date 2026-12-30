@@ -125,6 +125,9 @@ pub struct ChampionFile {
     /// The CHAMPION_CREATE that put it on the chain, once sent.
     #[serde(default)]
     pub chain_create_tx: Option<String>,
+    /// The chain's time from which no block takes that CHAMPION_CREATE.
+    #[serde(default)]
+    pub chain_create_until: Option<u64>,
     #[serde(default)]
     pub roots: Vec<RootMark>,
     /// The champion's 6529 identity, whose one wallet is the champion's,
@@ -434,6 +437,7 @@ impl Champions {
             next_source: 1,
             last_read: BTreeMap::new(),
             chain_create_tx: None,
+            chain_create_until: None,
             roots: Vec::new(),
             identity: None,
             founder_identity: None,
@@ -566,6 +570,8 @@ pub struct Sent {
     pub op: &'static str,
     pub tx_id: B32,
     pub max_fee: u128,
+    /// The chain's time from which no block takes it, Unix ms.
+    pub expires_at: u64,
 }
 
 /// Drafts `body` for the champion's wallet through the chain's node,
@@ -600,7 +606,7 @@ pub async fn send_body(
     }
     let chain_now = d.chain_now_fresh().await.map_err(|e| format!("the chain's time: {e}"))?;
     let prepared = register::prepare_as(&api, &network, &c.address, principal, body, d.draft_limits(chain_now)).await?;
-    let max_fee = prepared.tx.header.max_fee;
+    let (max_fee, expires_at) = (prepared.tx.header.max_fee, prepared.tx.header.expires_at);
     let now = now_ms();
     // The chain refuses a frozen or paused champion's transactions, and
     // one past its daily cap, at no fee: said here first, by name.
@@ -653,7 +659,7 @@ pub async fn send_body(
         return Err("the node took the transaction under another txId".into());
     }
     d.note_body(op, &prepared.tx.body, &c.address, &id, true);
-    Ok(Sent { op, tx_id: id, max_fee })
+    Ok(Sent { op, tx_id: id, max_fee, expires_at })
 }
 
 /// Wakes each champion whose time has come, at most [`MAX_WAKING`] at once,

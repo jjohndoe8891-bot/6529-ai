@@ -51,6 +51,10 @@ pub const MAX_PAYMENTS: usize = 2;
 pub const MAX_POST: usize = 1_000;
 /// How long a session's read of every source may take.
 const READ_WAIT_SECS: u64 = 120;
+/// The most bytes the session's reader prints: Python's JSON writes a
+/// character as up to two `\uXXXX` escapes, 12 bytes, and the rest holds
+/// the list around the texts.
+const MAX_READ_BYTES: usize = 12 * MAX_INPUT_CHARS + (16 << 10);
 
 /// What the champion read at one source this wake.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +134,12 @@ async fn run(state: &Arc<ApiState>, c: &Arc<Champion>, n: u64) -> Result<String,
     keep_raw(c, n, &f, &inputs)?;
     // Thinking costs: with sources and nothing new at any, it sleeps on.
     if !f.charter.sources.is_empty() && fresh.is_empty() {
+        // What an earlier wake couldn't publish or record goes now. While
+        // IPFS is off, that wake's log says already that its stores wait.
+        if state.offers.ipfs().is_some() {
+            publish_stores(state, c, n).await;
+        }
+        record_roots(state, c, n, &caps).await;
         return Ok("Slept: nothing new at its sources, so it didn't think.".into());
     }
     c.set_doing(Some("thinking"));
@@ -361,7 +371,8 @@ async fn read_in_session(
         code: session_script(&urls, per),
         timeout_secs: Some(READ_WAIT_SECS),
     };
-    let reply = state.tools.runs.run(&state.offers, body, &hosts).await.map_err(|e| run_words(&e))?;
+    let run = state.tools.runs.run_keeping(&state.offers, body, &hosts, MAX_READ_BYTES);
+    let reply = run.await.map_err(|e| run_words(&e))?;
     if reply.exit_code != Some(0) {
         let err: String = reply.stderr.chars().take(300).collect();
         return Err(format!("the reader ended with code {:?}: {err}", reply.exit_code));
@@ -575,9 +586,13 @@ fn accept_documents(
     inputs: &[Input],
     proposed: &[Accept],
 ) -> Result<usize, String> {
-    let known: std::collections::BTreeMap<u32, (&str, bool)> =
+    let mut known: std::collections::BTreeMap<u32, (&str, bool)> =
         f.sources.iter().map(|s| (s.id, (s.url.as_str(), s.trusted))).collect();
-    let this_wake: BTreeSet<u32> = inputs.iter().map(|i| i.source).collect();
+    // `f` was copied before this wake read its sources, so it lacks what
+    // was read now for the first time.
+    for i in inputs {
+        known.entry(i.source).or_insert((i.url.as_str(), i.trusted));
+    }
     let mut kept = 0usize;
     let now = now_ms();
     for a in proposed {
@@ -598,7 +613,7 @@ fn accept_documents(
             continue;
         }
         let cited: BTreeSet<u32> = a.sources.iter().copied().collect();
-        if cited.is_empty() || cited.iter().any(|s| !this_wake.contains(s) && !known.contains_key(s)) {
+        if cited.is_empty() || cited.iter().any(|s| !known.contains_key(s)) {
             refuse("it cites no input, or one it never read");
             continue;
         }
@@ -997,6 +1012,7 @@ mod tests {
             next_source: 1,
             last_read: Default::default(),
             chain_create_tx: None,
+            chain_create_until: None,
             roots: Vec::new(),
             identity: None,
             founder_identity: None,
@@ -1107,5 +1123,58 @@ mod tests {
         let refusals = c.log_tail(20).iter().filter(|e| e.kind == "refuse").count();
         assert_eq!(refusals, 5);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Proposes four documents on one trusted and two untrusted sources, read
+    /// before the wake took its copy of the file or, as a wake reads new
+    /// text, after it: how many were kept, and why each other wasn't.
+    async fn kept_citing(tag: &str, read_before: bool) -> (usize, Vec<String>) {
+        let d = crate::champions::knowledge::tests::temp(tag);
+        let cs = super::super::Champions::load(Some(d.clone()));
+        let mut new = super::super::tests::sample_new("Scribe");
+        new.charter = file().charter;
+        let c = cs.create(new).await.unwrap();
+        let read = |url: &str, trusted: bool| Input {
+            source: c.source_for(url, "aa", trusted, 1).unwrap(),
+            url: url.into(),
+            trusted,
+            sha256: "aa".into(),
+            text: "t".into(),
+            new: true,
+        };
+        let urls = [("https://example.org/", true), ("https://example.com/", false), ("https://example.net/", false)];
+        if read_before {
+            for (u, t) in urls {
+                read(u, t);
+            }
+        }
+        let f = c.snapshot();
+        let inputs = urls.map(|(u, t)| read(u, t));
+        let [t, u1, u2] = [inputs[0].source, inputs[1].source, inputs[2].source];
+        let acc =
+            |title: &str, sources: Vec<u32>| Accept { store: 0, title: title.into(), text: "Body.".into(), sources };
+        let proposed = [
+            acc("From a trusted source", vec![t]),
+            acc("From two untrusted sources", vec![u1, u2]),
+            acc("From one untrusted source", vec![u1]),
+            acc("Citing what it never read", vec![99]),
+        ];
+        let caps = f.charter.check(&f.name).unwrap();
+        let kept = accept_documents(&c, 1, &f, &caps, &inputs, &proposed).unwrap();
+        let refused = c.log_tail(20).into_iter().filter(|e| e.kind == "refuse").map(|e| e.text).collect();
+        let _ = std::fs::remove_dir_all(&d);
+        (kept, refused)
+    }
+
+    #[tokio::test]
+    async fn a_document_citing_a_source_first_read_this_wake_is_kept() {
+        let (kept, refused) = kept_citing("cite-new", false).await;
+        assert_eq!((kept, refused.len()), (2, 2), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn a_document_citing_a_source_read_before_this_wake_is_kept() {
+        let (kept, refused) = kept_citing("cite-known", true).await;
+        assert_eq!((kept, refused.len()), (2, 2), "{refused:?}");
     }
 }

@@ -33,6 +33,7 @@ use tokio::sync::watch;
 use crate::asleep::{self, AsleepSession};
 use crate::checkpoints::{self, SuspendedSession};
 use crate::gpus::{GpuAsk, GpuRefusal, GpuRoom, Gpus};
+use crate::network_offers::CurrentNet;
 use crate::oci_pull::{PullSetup, Puller};
 use crate::registry::Registry;
 use ai_host::oci;
@@ -78,6 +79,9 @@ pub struct Offers {
     ipfs: RwLock<Option<Arc<IpfsOffer>>>,
     egress: RwLock<Option<Arc<EgressOffer>>>,
     host: RwLock<Option<Arc<HostOffer>>>,
+    /// The network that runs now, for the host's sessions that leave
+    /// through another provider.
+    network: Arc<CurrentNet>,
     guard: RwLock<Option<watch::Receiver<GuardStatus>>>,
     switch: RwLock<Option<Arc<dyn OfferSwitch>>>,
     /// The interim registry, when the config has `[registry]`. It is no
@@ -171,7 +175,16 @@ impl Offers {
     }
 
     pub fn set_host(&self, host: Option<Arc<HostOffer>>) {
+        if let Some(h) = &host {
+            // Set once: a host keeps to the offers it was first set on.
+            let _ = h.network.set(self.network.clone());
+        }
         write(&self.host, host);
+    }
+
+    /// Sets the network that runs now, or None while it is off.
+    pub(crate) fn set_network(&self, net: Option<&Arc<Net>>) {
+        self.network.set(net);
     }
 
     pub fn host(&self) -> Option<Arc<HostOffer>> {
@@ -803,6 +816,8 @@ pub struct HostOffer {
     /// Container image pulls, with their cache in `oci/` beside
     /// `checkpoints`.
     pulls: Puller,
+    /// The network that runs now, once these are the service's offers.
+    network: std::sync::OnceLock<Arc<CurrentNet>>,
 }
 
 /// Dropping a create or wake request also frees its reserved ID.
@@ -890,7 +905,12 @@ impl HostOffer {
             proxy,
             gpus: Gpus::default(),
             pulls: Puller::new(oci_dir, PullSetup::default()),
+            network: std::sync::OnceLock::new(),
         }
+    }
+
+    fn current_net(&self) -> Arc<CurrentNet> {
+        self.network.get().cloned().unwrap_or_default()
     }
 
     /// Check the same update lock as inference before reserving a session.
@@ -1852,7 +1872,8 @@ impl HostOffer {
                 let mut reg = ClientRegistration::with_source(client.clone(), net.guest_ip.into(), req.policy.clone())
                     .with_routes(req.routes.clone());
                 if let Some(x) = exit {
-                    let to = crate::network_offers::NetExit::new(&x.net, x.peer, id.as_str(), x.policy.clone());
+                    let to = crate::network_offers::NetExit::new(&x.net, x.peer, id.as_str(), x.policy.clone())
+                        .following(self.current_net());
                     reg = reg.with_exit(Arc::new(to));
                 }
                 if let Err(err) = e.egress.register(reg) {
@@ -2424,7 +2445,8 @@ impl HostOffer {
                 let mut reg = ClientRegistration::with_source(client.clone(), s.net.guest_ip.into(), s.policy.clone())
                     .with_routes(s.routes.clone());
                 if let Some(x) = &exit {
-                    let to = crate::network_offers::NetExit::new(&x.net, x.peer, id.as_str(), x.policy.clone());
+                    let to = crate::network_offers::NetExit::new(&x.net, x.peer, id.as_str(), x.policy.clone())
+                        .following(self.current_net());
                     reg = reg.with_exit(Arc::new(to));
                 }
                 if let Err(err) = e.egress.register(reg) {
@@ -2523,9 +2545,21 @@ impl HostOffer {
             records: None,
             error: None,
         });
-        match link.net.upgrade() {
+        match self.current_net().or(&link.net) {
             Some(net) => match net.egress_close(link.peer, id.as_str()).await {
-                Ok(head) => ep.records = serde_json::from_value::<EgressCommitment>(head).ok(),
+                Ok(head) => {
+                    ep.records = serde_json::from_value::<EgressCommitment>(head).ok();
+                    // A network that started again under another peer ID has
+                    // another client there, from the first connection on.
+                    let client = ai_net::egress::client_id(&net.peer_id(), id.as_str());
+                    if client != ep.client {
+                        log::info!("session {id}: {} knew it as {} before the network restarted", ep.peer, ep.client);
+                        match ep.records {
+                            Some(_) => ep.client = client,
+                            None => ep.error = Some("no connection since the network restarted".into()),
+                        }
+                    }
+                }
                 Err(e) => ep.error = Some(format!("closing the tunnel: {e}")),
             },
             None => ep.error = Some("the network stopped before the session ended".into()),

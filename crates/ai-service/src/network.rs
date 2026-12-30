@@ -289,6 +289,13 @@ impl NetworkConfig {
     /// Checks every value, whether or not the network is on. `registry` says
     /// whether the config has `[registry]`, whose models the page can serve.
     pub fn check(&self, serve: &[Serve], registry: bool) -> Result<(), String> {
+        self.check_without(serve, registry, &[])
+    }
+
+    /// As [`NetworkConfig::check`], with the providers whose keys `removed`
+    /// holds left out, as the page leaves them out on this computer: the
+    /// transport needn't reach them.
+    pub fn check_without(&self, serve: &[Serve], registry: bool, removed: &[String]) -> Result<(), String> {
         NetworkId::new(&self.name).map_err(|e| format!("network.name: {e}"))?;
         addrs("listen", self.listen.as_deref().unwrap_or_default())?;
         addrs("announce", &self.announce)?;
@@ -345,6 +352,9 @@ impl NetworkConfig {
             }
             if !self.allow_direct {
                 for (i, p) in providers.iter().enumerate() {
+                    if removed.contains(&ai_net::sources::entry_key(p)) {
+                        continue;
+                    }
                     if !p.contact.iter().any(ai_net::onion::is_onion) {
                         return Err(format!(
                             "network.providers: provider {} gives no onion address, and transport = \"tor\" dials only onion addresses: give its onion address, or set allow_direct = true, which shows that provider this computer's IP address",

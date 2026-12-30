@@ -27,7 +27,9 @@
 
 use std::sync::Arc;
 
+use ai_chain::api::TxState;
 use ai_chain::champion as cc;
+use ai_chain::register;
 use ai_chain::tx::Body;
 use ai_chain::wallet::{amount_text, parse_amount};
 use ai_keys::{Address, B32};
@@ -172,9 +174,11 @@ pub(crate) async fn one(ctx: &Ctx, address: &str) -> Reply {
     // The identities the chain binds the champion's wallet and this
     // computer's wallet to, kept once found.
     learn_identities(&ctx.state, &c).await;
+    follow_create(&ctx.state, &c).await;
     let f = c.snapshot();
     v["identity"] = json!(f.identity);
     v["founderIdentity"] = json!(f.founder_identity);
+    v["chainCreateTx"] = json!(f.chain_create_tx);
     v["onChain"] = on_chain(&ctx.state, &f).await;
     v["level"] = level_view(&ctx.state, &f).await;
     Ok(json(StatusCode::OK, &v))
@@ -255,19 +259,20 @@ pub(crate) async fn act(req: Request<Incoming>, ctx: &Ctx, address: &str, what: 
             next.check(&name).map_err(bad_request)?;
             f.charter.keeps_stores(&next).map_err(bad_request)?;
             let sha = ai_keys::hex::encode(&next.hash(&name));
-            if sha == f.charter_sha256 {
+            if sha != f.charter_sha256 {
+                let v = c
+                    .change(|f| {
+                        f.charter = next;
+                        f.name = name;
+                        f.charter_version += 1;
+                        f.charter_sha256 = sha.clone();
+                        f.charter_version
+                    })
+                    .map_err(refused)?;
+                founder_note(format!("Changed the charter to version {v}, SHA-256 {sha}."));
+            } else if !chain_has_another_charter(st, &f).await {
                 return Err(bad_request("the charter is the same as before"));
             }
-            let v = c
-                .change(|f| {
-                    f.charter = next;
-                    f.name = name;
-                    f.charter_version += 1;
-                    f.charter_sha256 = sha.clone();
-                    f.charter_version
-                })
-                .map_err(refused)?;
-            founder_note(format!("Changed the charter to version {v}, SHA-256 {sha}."));
             chain_update(st, &c, cc::SET_CHARTER | cc::SET_CAP, 0).await;
         }
         "settings" => {
@@ -437,13 +442,18 @@ pub(crate) async fn act(req: Request<Incoming>, ctx: &Ctx, address: &str, what: 
                 return Err(locked());
             }
             learn_identities(st, &c).await;
+            follow_create(st, &c).await;
             let f = c.snapshot();
             if f.chain_create_tx.is_some() {
                 return Err(refused("it was put on the chain already"));
             }
             let s = send_create(st, &c).await.map_err(refused)?;
             let tx = hx(&s.tx_id);
-            c.change(|f| f.chain_create_tx = Some(tx.clone())).map_err(refused)?;
+            c.change(|f| {
+                f.chain_create_tx = Some(tx.clone());
+                f.chain_create_until = Some(s.expires_at);
+            })
+            .map_err(refused)?;
             c.note_entry(LogEntry {
                 t: now_ms(),
                 wake: 0,
@@ -540,6 +550,62 @@ async fn learn_identities(st: &crate::ApiState, c: &Champion) {
     }
 }
 
+/// Forgets a CHAMPION_CREATE that failed, or that no block can take any
+/// more, so that its founder can send another. The finalized block decides:
+/// while it holds no record of the champion and still can, nothing changes.
+async fn follow_create(st: &crate::ApiState, c: &Champion) {
+    let f = c.snapshot();
+    let (Some(d), Some(id), Some(tx)) = (st.chain(), super::identity(&f), f.chain_create_tx) else { return };
+    let Ok(tx_id) = ai_keys::hex::decode_fixed::<32>(&tx) else { return };
+    let api = d.api();
+    let Ok((read, None)) = api.state(&cc::champion_key(&id)).await else { return };
+    let why = match api.tx(&tx_id).await {
+        Ok(TxState::Final { height, code, name, .. } | TxState::Failed { height, code, name, .. })
+            if code != 0 && height <= read.height =>
+        {
+            format!("{name} ({code:#06x})")
+        }
+        // Unknown to the node, waiting, or in a block another can replace.
+        Ok(TxState::Pending | TxState::InBlock { .. } | TxState::Failed { .. }) => match f.chain_create_until {
+            Some(until) if read.time_ms >= until => "no block took it in time".into(),
+            Some(_) => return,
+            // Sent before the time was kept: no draft is taken for longer
+            // than this from now.
+            None => {
+                let most = register::Limits::default();
+                let until = read.time_ms.saturating_add(most.max_window_ms + most.max_skew_ms);
+                let _ = c.change(|f| f.chain_create_until = Some(until));
+                return;
+            }
+        },
+        _ => return,
+    };
+    let forgotten = c.change(|f| {
+        let same = f.chain_create_tx.as_ref() == Some(&tx);
+        if same {
+            f.chain_create_tx = None;
+            f.chain_create_until = None;
+        }
+        same
+    });
+    if forgotten == Ok(true) {
+        c.note(0, "problem", format!("Its CHAMPION_CREATE {tx} didn't go through: {why}. Put it on the chain again."));
+    }
+}
+
+/// Whether the chain's record of the champion, at the head block, holds
+/// another charter hash or cap than its charter: an update of it failed or
+/// hasn't landed.
+async fn chain_has_another_charter(st: &crate::ApiState, f: &super::ChampionFile) -> bool {
+    let (Some(d), Some(id), Some(_)) = (st.chain(), super::identity(f), &f.chain_create_tx) else { return false };
+    let Ok(caps) = f.charter.check(&f.name) else { return false };
+    match d.api().state_head(&cc::champion_key(&id)).await {
+        Ok((_, Some(v))) => cc::ChampionRecord::decode(&v)
+            .is_ok_and(|r| r.charter_hash != f.charter.hash(&f.name) || r.daily_out_cap != caps.daily),
+        _ => false,
+    }
+}
+
 /// The champion's level as the chain computes it, when the node gives the
 /// read and the champion has an identity: its REP, TDH, the value the
 /// freeze tests, its level and its freeze. Null otherwise.
@@ -576,7 +642,8 @@ async fn send_as_founder(st: &crate::ApiState, f: &super::ChampionFile, body: Bo
     if id != prepared.tx_id {
         return Err("the node took the transaction under another txId".into());
     }
-    Ok(super::Sent { op, tx_id: id, max_fee: prepared.tx.header.max_fee })
+    let h = &prepared.tx.header;
+    Ok(super::Sent { op, tx_id: id, max_fee: h.max_fee, expires_at: h.expires_at })
 }
 
 /// CHAMPION_CREATE: the founder marks the champion's identity, with the

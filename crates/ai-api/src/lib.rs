@@ -238,7 +238,8 @@ impl ApiState {
 
     /// Sets the network chat requests may go to, or None. Without one, the
     /// forwards to sessions on other providers close. The registry gets it
-    /// too: its fetches dial the Kubo of each provider that offers IPFS.
+    /// too: its fetches dial the Kubo of each provider that offers IPFS. So
+    /// do the sessions that leave through another provider.
     pub fn set_network(&self, net: Option<Arc<ai_net::Net>>) {
         if net.is_none() {
             self.forwards.close_all();
@@ -246,6 +247,7 @@ impl ApiState {
         if let Some(registry) = self.offers.registry() {
             registry.set_network(net.as_ref());
         }
+        self.offers.set_network(net.as_ref());
         *self.network.write().unwrap_or_else(|e| e.into_inner()) = net;
     }
 

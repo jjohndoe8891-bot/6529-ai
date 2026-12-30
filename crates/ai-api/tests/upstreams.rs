@@ -970,3 +970,136 @@ async fn a_daily_read_that_is_refused_or_cut_off() {
     assert_logs_hold_no_key();
     env.stop().await;
 }
+
+/// A company in Anthropic's shape that starts a streamed reply and then
+/// says nothing more, or keeps writing when `talks`, until the service
+/// closes the connection, which it notes.
+async fn unfinished_company(talks: bool) -> (String, Arc<tokio::sync::Notify>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let noted = closed.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let noted = noted.clone();
+            tokio::spawn(async move {
+                let mut got = vec![0; 64 << 10];
+                let n = s.read(&mut got).await.unwrap_or(0);
+                if got[..n].starts_with(b"GET ") {
+                    let list = "{\"data\": [{\"id\": \"model-test\"}]}";
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close", list.len());
+                    let _ = s.write_all(format!("{head}\r\n\r\n{list}").as_bytes()).await;
+                    return;
+                }
+                let chunk = |event: &str| format!("{:x}\r\n{event}\r\n", event.len());
+                let start = chunk("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n");
+                let more = chunk(
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n",
+                );
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                s.write_all(format!("{head}{start}").as_bytes()).await.unwrap();
+                loop {
+                    tokio::select! {
+                        r = s.read(&mut got) => if !matches!(r, Ok(n) if n > 0) { break },
+                        () = tokio::time::sleep(Duration::from_millis(50)), if talks => {
+                            let _ = s.write_all(more.as_bytes()).await;
+                        }
+                    }
+                }
+                noted.notify_one();
+            });
+        }
+    });
+    (base, closed)
+}
+
+/// Starts a streamed chat, leaves after its first chunk, and says whether
+/// the request to the company then ends.
+async fn the_request_ends_when_the_client_leaves(name: &str, talks: bool) -> bool {
+    let env = setup(name).await;
+    let (base, closed) = unfinished_company(talks).await;
+    env.state.upstreams.set_base(UpstreamKind::Anthropic, &base).unwrap();
+    let (s, v) = env.post("/ai/v1/upstreams", OWNER, json!({"kind": "anthropic", "key": ANTHROPIC_GOOD})).await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(env.choose("anthropic", &["model-test"]).await.0, 200);
+    let url = format!("{}/v1/chat/completions", env.api);
+    let req = env.client.post(url).bearer_auth(OWNER).json(&chat("anthropic/model-test", true));
+    let mut r = req.send().await.unwrap();
+    let first = r.chunk().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("\"role\":\"assistant\""), "{first:?}");
+    let early = tokio::time::timeout(Duration::from_millis(300), closed.notified()).await;
+    assert!(early.is_err(), "the request goes on while the client reads");
+    drop(r);
+    let ended = tokio::time::timeout(Duration::from_secs(3), closed.notified()).await.is_ok();
+    env.stop().await;
+    ended
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_ends_the_request_while_the_company_is_silent() {
+    assert!(the_request_ends_when_the_client_leaves("leaves-silent", false).await, "the request goes on");
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_ends_the_request_while_the_company_writes() {
+    assert!(the_request_ends_when_the_client_leaves("leaves-writing", true).await, "the request goes on");
+}
+
+/// Adds a company, starts the service again after `edit` changed its list
+/// on disk, adds another company and reads every list as the service does
+/// daily, and says whether `kept` is still in the file.
+async fn the_list_still_holds(name: &str, kept: &str, edit: impl Fn(&str) -> String) -> bool {
+    let env = setup(name).await;
+    assert_eq!(env.add_acme(GOOD).await.0, 201);
+    assert_eq!(env.choose("acme", &["model-a"]).await.0, 200);
+    let Env { company, store, running, dir, .. } = env;
+    running.stop().await;
+    let file = dir.join("upstreams.json");
+    let before = edit(&std::fs::read_to_string(&file).unwrap());
+    std::fs::write(&file, &before).unwrap();
+    assert!(before.contains(kept));
+    let env = start(&dir, company, store).await;
+    env.state.upstreams.read_all().await;
+    assert!(std::fs::read_to_string(&file).unwrap().contains(kept), "the daily read dropped {kept}");
+    let (status, v) = env.post("/ai/v1/upstreams", OWNER, json!({"kind": "anthropic", "key": ANTHROPIC_GOOD})).await;
+    let after = std::fs::read_to_string(&file).unwrap();
+    // An Add that answers OK is in the file, and one refused says why.
+    assert_eq!(status == 201, after.contains("\"anthropic\""), "{status} {v}");
+    assert!(status == 201 || v["error"]["message"].as_str().unwrap().contains("upstreams.json"), "{v}");
+    assert!(env.dir.join("keys").join("upstream-acme.key").exists());
+    assert_logs_hold_no_key();
+    env.stop().await;
+    after.contains(kept)
+}
+
+/// `list` with another company at its end, whose `kind` and base URL are
+/// these.
+fn with_another(list: &str, kind: &str, base: &str) -> String {
+    let mut all: Vec<Value> = serde_json::from_str(list).unwrap();
+    all.push(json!({"id": "other", "kind": kind, "name": "Other", "baseUrl": base}));
+    serde_json::to_string_pretty(&all).unwrap()
+}
+
+#[tokio::test]
+async fn a_list_that_is_no_json_keeps_its_companies() {
+    assert!(the_list_still_holds("no-json", "model-a", |l| l.trim_end().trim_end_matches(']').into()).await);
+}
+
+#[tokio::test]
+async fn a_list_with_a_kind_this_version_lacks_keeps_its_companies() {
+    let edit = |l: &str| with_another(l, "a-later-kind", "https://api.example.com/v1");
+    assert!(the_list_still_holds("later-kind", "model-a", edit).await);
+}
+
+#[tokio::test]
+async fn a_company_left_out_at_the_start_stays_in_the_list() {
+    let edit = |l: &str| with_another(l, "openai-compatible", "http://api.example.com/v1");
+    assert!(the_list_still_holds("left-out", "\"other\"", edit).await);
+}
+
+#[tokio::test]
+async fn a_list_that_is_read_whole_keeps_its_companies() {
+    assert!(the_list_still_holds("whole", "model-a", str::to_string).await);
+}

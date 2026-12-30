@@ -53,7 +53,8 @@ and runs at most 2 wakes at once. A wake, in order:
    Each source gives at most 24,000 characters divided by the number of
    sources. A read whose text differs from the one its model last
    thought about is new, and is kept as raw input in store 0. When no
-   source has anything new, the wake ends there, and buys no thinking.
+   source has anything new, the wake buys no thinking: it publishes the
+   stores and records the roots an earlier wake couldn't, and ends there.
 3. **Thinking.** It sends its model on the network its charter, its
    state, the titles of what it knows, and what it read. It asks for one
    JSON object: the documents to keep, the payments to make, the posts to
@@ -147,7 +148,7 @@ and its number of documents show.
 | Pause, Resume | Stops and starts its schedule; its key stays unlocked |
 | Stop | Locks its key and stops it |
 | Wake now | Runs a wake within 20 seconds |
-| Change the charter | A new version and a new hash. Stores can be added, never changed or removed |
+| Change the charter | A new version and a new hash. Stores can be added, never changed or removed. Saving the same charter again sends the chain its hash and cap once more, where the chain holds others |
 | Fund it | Sends $fake6529 from this computer's chain wallet |
 | Withdraw | Sends an amount, or all but the most fee, to the founder's address. The daily cap doesn't apply to the founder |
 | Show the key | An encrypted store's key, after the passphrase |
@@ -180,7 +181,8 @@ wallet's address, where "Fund it" sends it.
   identity. It carries the charter's SHA-256, the daily cap and the
   champion wallet's consent: its signature over `ChampionConsent`
   (champion, founder, charter hash, daily cap) as EIP-712 in the chain's
-  transaction domain.
+  transaction domain. One that failed, or that no block took by its end
+  date, is forgotten, and the founder can send another.
 - **CHAMPION_UPDATE** (0x1135) goes the same way when the founder pauses
   or resumes the champion or changes its charter: the pause, or the
   charter's new hash and cap.

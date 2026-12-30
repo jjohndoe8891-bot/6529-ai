@@ -278,6 +278,9 @@ fn random_below(d: Duration) -> Duration {
 pub struct Upstreams {
     dir: Option<PathBuf>,
     entries: RwLock<Vec<Entry>>,
+    /// Why `upstreams.json` holds more than `entries`, when it wasn't read
+    /// whole at the start. Until it is, nothing writes over it.
+    unread: Option<String>,
     /// Held across each change to the files, so two changes can't
     /// interleave.
     writing: Mutex<()>,
@@ -307,7 +310,7 @@ impl Upstreams {
     /// Without a data folder nothing can be added. `client` must follow no
     /// redirect, so a key never goes to another host.
     pub fn load(dir: Option<PathBuf>, client: reqwest::Client) -> Upstreams {
-        let entries = dir.as_deref().map(load_entries).unwrap_or_default();
+        let (entries, unread) = dir.as_deref().map(load_entries).unwrap_or_default();
         if !entries.is_empty() {
             let names: Vec<&str> = entries.iter().map(|e| e.saved.name.as_str()).collect();
             log::info!("closed models: {} added in the page, used from this computer alone", names.join(", "));
@@ -315,6 +318,7 @@ impl Upstreams {
         Upstreams {
             dir,
             entries: RwLock::new(entries),
+            unread,
             writing: Mutex::new(()),
             client,
             bases: RwLock::new(HashMap::new()),
@@ -396,6 +400,24 @@ impl Upstreams {
         }
     }
 
+    /// The data folder, to change `upstreams.json` in.
+    ///
+    /// # Errors
+    ///
+    /// `without`, when there is no data folder, and why the file must stay
+    /// as it is, when it wasn't read whole.
+    fn dir_to_change(&self, without: impl FnOnce() -> UpstreamError) -> Result<PathBuf, UpstreamError> {
+        let dir = self.dir.clone().ok_or_else(without)?;
+        match &self.unread {
+            None => Ok(dir),
+            Some(why) => Err(UpstreamError::Save(format!(
+                "{} wasn't read whole at the start ({why}), so nothing changes, to keep what it holds; repair it, or \
+                 move it away to start a new list, then start 6529 AI again",
+                dir.join(FILE).display()
+            ))),
+        }
+    }
+
     fn set_state(&self, id: &str, state: KeyState) {
         if let Some(e) = write(&self.entries).iter_mut().find(|e| e.saved.id == id) {
             e.state = state;
@@ -407,7 +429,7 @@ impl Upstreams {
     /// `upstreams.json`. With `seen_now`, the person sees the list now, so
     /// none of its models count as new. Says what the list holds.
     fn keep_list(&self, id: &str, listed: Vec<UpstreamModel>, seen_now: bool) -> Result<String, UpstreamError> {
-        let dir = self.dir.clone().ok_or_else(|| not_added(id))?;
+        let dir = self.dir_to_change(|| not_added(id))?;
         let _w = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let mut next: Vec<Saved> = read(&self.entries).iter().map(|e| e.saved.clone()).collect();
         let s = next.iter_mut().find(|s| s.id == id).ok_or_else(|| not_added(id))?;
@@ -505,7 +527,7 @@ impl Upstreams {
     /// the company and its key only when the company accepts it. Returns
     /// the company and its list, from which the page chooses models.
     pub async fn add(&self, body: AddUpstreamBody) -> Result<(UpstreamView, Vec<AvailableModel>), UpstreamError> {
-        let dir = self.dir.clone().ok_or_else(|| {
+        let dir = self.dir_to_change(|| {
             UpstreamError::Invalid("this service has no data folder to keep a key in, so it can't add a company".into())
         })?;
         let key = check_key(&body.key).map_err(UpstreamError::Invalid)?;
@@ -637,7 +659,7 @@ impl Upstreams {
     /// list dropped stays until the person unticks it. A company whose list
     /// was never read has it read first.
     pub async fn choose(&self, id: &str, models: &[String]) -> Result<UpstreamView, UpstreamError> {
-        let dir = self.dir.clone().ok_or_else(|| not_added(id))?;
+        let dir = self.dir_to_change(|| not_added(id))?;
         if models.len() > 200 {
             return Err(UpstreamError::Invalid("choose at most 200 models".into()));
         }
@@ -671,7 +693,7 @@ impl Upstreams {
     /// Forgets a company: its models leave Chat and `/v1/models` at once,
     /// and its key file is deleted.
     pub fn remove(&self, id: &str) -> Result<UpstreamView, UpstreamError> {
-        let dir = self.dir.clone().ok_or_else(|| not_added(id))?;
+        let dir = self.dir_to_change(|| not_added(id))?;
         let _w = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, next): (Vec<Saved>, Vec<Saved>) =
             read(&self.entries).iter().map(|e| e.saved.clone()).partition(|s| s.id == id);
@@ -990,16 +1012,21 @@ fn save_list(dir: &Path, list: &[Saved]) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}; nothing changed", path.display()))
 }
 
-fn load_entries(dir: &Path) -> Vec<Entry> {
+/// The companies `upstreams.json` in `dir` names, and why it wasn't read
+/// whole, when it wasn't.
+fn load_entries(dir: &Path) -> (Vec<Entry>, Option<String>) {
     let path = dir.join(FILE);
+    let mut unread = None;
     let saved: Vec<Saved> = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
             log::error!("{} is not a list of closed models' APIs ({e}); using none of them", path.display());
+            unread = Some(e.to_string());
             Vec::new()
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
             log::error!("cannot read {}: {e}; using none of the closed models' APIs", path.display());
+            unread = Some(e.to_string());
             Vec::new()
         }
     };
@@ -1008,6 +1035,7 @@ fn load_entries(dir: &Path) -> Vec<Entry> {
         // The ID names a file, so it holds nothing but a plain name.
         if !valid_id(&s.id) || out.iter().any(|e| e.saved.id == s.id) || check_base_url(&s.base_url).is_err() {
             log::error!("{}: the entry {:?} is not valid; leaving it out", path.display(), s.id);
+            unread = Some(format!("the entry {:?} is not valid", s.id));
             continue;
         }
         let kp = key_path(dir, &s.id);
@@ -1024,7 +1052,7 @@ fn load_entries(dir: &Path) -> Vec<Entry> {
         }
         out.push(Entry { saved: s, key, state, checked_at: None });
     }
-    out
+    (out, unread)
 }
 
 /// A key file someone loosened by hand goes back to its owner only.
