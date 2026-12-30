@@ -283,9 +283,9 @@ pub struct Guest {
     status: Mutex<Status>,
     /// One fetch at a time.
     one: tokio::sync::Mutex<()>,
-    /// Fetches begun, so a caller that waited for another's fetch takes
+    /// Fetches ended, so a caller that waited for another's fetch takes
     /// its outcome instead of starting one more.
-    begun: AtomicU64,
+    ended: AtomicU64,
 }
 
 impl Guest {
@@ -298,7 +298,7 @@ impl Guest {
             fetcher,
             status: Mutex::new(Status { state: GuestState::Missing, done: 0, via: None, reason: None }),
             one: tokio::sync::Mutex::new(()),
-            begun: AtomicU64::new(0),
+            ended: AtomicU64::new(0),
         };
         if guest.ready().is_some() {
             lock(&guest.status).state = GuestState::Ready;
@@ -436,21 +436,24 @@ impl Guest {
         registry: Option<&Registry>,
         ipfs: Option<Arc<IpfsOffer>>,
     ) -> Result<GuestFiles, String> {
-        let seen = self.begun.load(Ordering::SeqCst);
+        // Read before the lock: a fetch under way now hasn't ended yet.
+        let seen = self.ended.load(Ordering::SeqCst);
         let _one = self.one.lock().await;
         if let Some(files) = self.ready() {
             self.set(|s| *s = Status { state: GuestState::Ready, done: 0, via: None, reason: None });
             self.remove_old();
             return Ok(files);
         }
-        if self.begun.load(Ordering::SeqCst) != seen {
+        if self.ended.load(Ordering::SeqCst) != seen {
             if let Some(reason) = lock(&self.status).reason.clone() {
                 return Err(reason);
             }
         }
-        self.begun.fetch_add(1, Ordering::SeqCst);
         self.set(|s| *s = Status { state: GuestState::Fetching, done: 0, via: None, reason: None });
-        match self.fetch_and_unpack(registry, ipfs).await {
+        let fetched = self.fetch_and_unpack(registry, ipfs).await;
+        // A fetch cut short doesn't get here, so a waiting caller makes its own.
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        match fetched {
             Ok(files) => {
                 self.set(|s| *s = Status { state: GuestState::Ready, done: 0, via: None, reason: None });
                 log::info!(
