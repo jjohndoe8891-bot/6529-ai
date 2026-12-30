@@ -209,7 +209,7 @@ memory, and names its disks. So one template serves one key, made of:
 
 A key that changes, as when the guest's pin or Firecracker's release
 does, names another template. The old template of the same image is
-deleted when the new one is built.
+deleted when the new one is built, unless the other offer uses it.
 
 Only a session in the offer's own shape, its `[offers.vm.session]` or
 `[offers.hosting.session]` limits, starts from a template. A session
@@ -1789,7 +1789,7 @@ config.
 | `host/images/oci-<hex>`, `oci-<hex>.ext4` and `.oci-<hex>*.oci.json` | An image made from a container image, for gVisor and for Firecracker, and the record of its reference, digests and layers | A pull of a container image, with no sandbox helper |
 | `host/oci/blobs/sha256/<hex>` | A container image's layers, by SHA-256, at most 16 GiB | A pull |
 | `host/oci/egress/` | The pulls' proxy's records of each request | A pull |
-| `host/sessions/<id>/` | A session's workspace image and staging folder. For gVisor also its mount point, OCI bundle and `runsc.pid`, and under TLS recording `trust/`. For Firecracker `console.log`, and without the jailer its sockets. `workspaces_dir` names another folder | A session runs |
+| `host/sessions/<id>/` | A session's workspace image and staging folder. For gVisor also its mount point, OCI bundle and `runsc.pid`, and under TLS recording `trust/`. For Firecracker `console.log`, and without the jailer its sockets. For a VM that can sleep `started-image`, a hard link to the image it started from, which its wake gets when a new image took that one's place. `workspaces_dir` names another folder | A session runs |
 | `host/sessions/.templates/<key>/` | A Firecracker template: `template.vmstate`, `template.memory`, `key.json` and the template's `console.log` | The first session of a key starts with `firecracker_snapshots` on |
 | `host/sessions/.jail/` | The jailer's chroots, one per running VM, and in `files/` copies of images and kernels from another file system | A VM runs under the jailer |
 | `host/sessions/.pool/` | The warm pool's VMs without the jailer, and every pool VM's console log | `firecracker_warm_pool` is above 0 |

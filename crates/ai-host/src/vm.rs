@@ -182,10 +182,16 @@ impl MainSlot {
         m.detached = false;
     }
 
-    /// Whether the agent keeps the main process's exit: only then can the
-    /// VM's connections reset, as at a snapshot, without ending it.
+    /// Whether the agent keeps the main process's exit.
     pub fn detached(&self) -> bool {
         self.lock().detached
+    }
+
+    /// Whether the main process runs on a connection of its own, which a
+    /// snapshot would reset, and so end it.
+    #[cfg(unix)]
+    pub fn attached(&self) -> bool {
+        self.lock().task.is_some()
     }
 
     /// The main process's exit once it ended. A detached one is asked of
@@ -199,6 +205,9 @@ impl MainSlot {
         if let Some(state) = asked.ok().and_then(|out| serde_json::from_slice::<MainState>(&out).ok()) {
             if state.ended {
                 self.lock().exit = Some(state.code);
+            } else if state.run == 0 {
+                // None started before the sleep this guest woke from.
+                self.lock().exit.get_or_insert(None);
             }
         }
         self.lock().exit

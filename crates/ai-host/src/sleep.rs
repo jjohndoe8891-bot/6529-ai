@@ -49,6 +49,41 @@ pub fn write_record(paths: &SessionPaths, record: &SleepRecord) -> std::io::Resu
     Ok(())
 }
 
+/// A VM's image in the session's folder: another name of the file it
+/// started from.
+fn kept_image(paths: &SessionPaths) -> String {
+    format!("{}/started-image", paths.dir)
+}
+
+/// Keeps the image a VM starts from, for a wake: a new guest's image can
+/// take its place in the images folder while the session sleeps. A hard
+/// link takes no space until then. Where the two folders are on different
+/// file systems there is none, and the log says so.
+pub fn keep_image(paths: &SessionPaths, image: &str) {
+    let kept = kept_image(paths);
+    let _ = std::fs::remove_file(&kept);
+    if let Err(e) = std::fs::canonicalize(image).and_then(|from| std::fs::hard_link(from, &kept)) {
+        log::warn!("{image} has no link at {kept}, so a wake after it is replaced would get the new one: {e}");
+    }
+}
+
+/// The image a woken VM gets: `image`, or the file it started from when
+/// another has taken its place.
+pub fn image_to_wake(paths: &SessionPaths, image: &str) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file = |path: &str| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        let kept = kept_image(paths);
+        if file(&kept).is_some_and(|k| file(image) != Some(k)) {
+            return kept;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = paths;
+    image.to_string()
+}
+
 /// Whether the session's folder holds a sleep that hasn't woken: then
 /// nothing but its own wake may touch the workspace, which the saved guest
 /// holds half in memory.

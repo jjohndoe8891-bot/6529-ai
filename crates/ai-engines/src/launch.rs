@@ -364,13 +364,19 @@ fn request_context(entry: &CatalogEntry, opts: &ServeOptions, mac: bool) -> Opti
     opts.context.or_else(|| default_context(entry.model.modality, mac, opts))
 }
 
+/// The last `-c` among the catalog's and the config's flags, which wins
+/// over the one the service passes.
+fn own_context<'a>(entry: &'a CatalogEntry, opts: &'a ServeOptions) -> Option<&'a str> {
+    last_value(entry.args.iter().chain(opts.args.iter()), &["-c", "--ctx-size"])
+}
+
 /// The tokens llama-server's cache holds for `entry`, as [`launch_for`]
 /// builds its command line: the last `-c` among the catalog's and the
 /// config's flags, else the one the service passes, which with slots
 /// sized from the room is the request's context for every 4 slots. None
 /// when it gets none, or `-c 0`, the model's own.
 fn llama_context(entry: &CatalogEntry, opts: &ServeOptions, mac: bool) -> Option<u32> {
-    let c = match last_value(entry.args.iter().chain(opts.args.iter()), &["-c", "--ctx-size"]) {
+    let c = match own_context(entry, opts) {
         Some(v) => v.parse().ok(),
         None => request_context(entry, opts, mac).map(|c| pool_context(c, sized(opts))),
     };
@@ -395,11 +401,15 @@ fn pool_context(context: u32, slots: Option<u32>) -> u32 {
 }
 
 /// The flags of slots sized from the room: `n` slots in one cache that
-/// they share (`-kvu`), each request held to `context` tokens. With `-np`
-/// given and no `-kvu`, llama-server would split the cache into `n`
-/// equal parts, each a fraction of `context`.
+/// they share (`-kvu`), each request held to `context` tokens, or to the
+/// whole cache with 0. With `-np` given and no `-kvu`, llama-server would
+/// split the cache into `n` equal parts, each a fraction of `context`.
 pub fn sized_slots_flags(n: u32, context: u32) -> Vec<String> {
-    vec!["-np".into(), n.to_string(), "-kvu".into(), "--kv-unified-per-slot".into(), context.to_string()]
+    let mut args = vec!["-np".into(), n.to_string(), "-kvu".into()];
+    if context > 0 {
+        args.extend(["--kv-unified-per-slot".into(), context.to_string()]);
+    }
+    args
 }
 
 /// The flags the service passes llama-server for speed, before the
@@ -829,7 +839,8 @@ fn python_env(work_dir: Option<&Path>) -> Vec<(String, String)> {
 }
 
 /// The command that serves `entry` from the files in `model_dir` on
-/// 127.0.0.1:`port`.
+/// 127.0.0.1:`port`. For vLLM and MLX `model_dir` is the folder they
+/// read, [`hf_folder`]'s.
 pub fn launch_for(
     entry: &CatalogEntry,
     model_dir: &Path,
@@ -863,7 +874,13 @@ pub fn launch_for(
             let speech = (entry.model.modality == Modality::TextToSpeech).then_some(SPEECH_PARALLEL);
             match (opts.parallel.or(speech), sized(opts), context) {
                 (Some(n), _, _) => args.extend(["-np".into(), n.to_string()]),
-                (None, Some(n), Some(c)) if n > 4 => args.extend(sized_slots_flags(n, c)),
+                (None, Some(n), Some(c)) if n > 4 => {
+                    // The catalog's or the config's own -c is the cache's
+                    // size, and a request may take all of it. `-c 0`, the
+                    // model's own context, names no number to hold it to.
+                    let c = own_context(entry, opts).map_or(c, |v| v.parse().unwrap_or(0));
+                    args.extend(sized_slots_flags(n, c));
+                }
                 _ => {}
             }
             args.extend(speed_flags(opts));
@@ -898,7 +915,7 @@ pub fn launch_for(
             (need_bin(&bins.sd_server, "sd-server")?, args)
         }
         Engine::Vllm => {
-            let shape = ai_models::hf::model_shape(&entry.model, model_dir);
+            let shape = ai_models::hf::folder_shape(model_dir);
             let plan = vllm_plan(entry, opts, shape.as_ref());
             let share = format!("{}.{:03}", plan.share_milli / 1000, plan.share_milli % 1000);
             let context = plan.context.map_or_else(|| "auto".to_string(), |c| c.to_string());
@@ -924,7 +941,7 @@ pub fn launch_for(
             let root = need_bin(&bins.mlx, "the MLX engine")?;
             let context = mlx_context(entry, opts);
             let parallel = opts.parallel.unwrap_or(MLX_PARALLEL).max(1);
-            let shape = ai_models::hf::model_shape(&entry.model, model_dir);
+            let shape = ai_models::hf::folder_shape(model_dir);
             let cache = mlx_cache_bytes(shape.as_ref(), context, parallel);
             // -I: no PYTHON* variable, user site or script folder on the
             // path. -B: no .pyc written into the app, whose signature
@@ -1764,6 +1781,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A model of 20 heads with its files in `tmp`, each name after
+    /// `prefix`, and the folder its engine reads.
+    #[cfg(unix)]
+    fn a_model_of_20_heads(engine: &str, prefix: &str, tmp: &Path) -> (Catalog, PathBuf) {
+        let _ = std::fs::remove_dir_all(tmp);
+        let models = tmp.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let mut text =
+            format!("[[model]]\nid = \"q\"\nengine = \"{engine}\"\nmodality = \"chat\"\nlicense = \"Apache-2.0\"\n");
+        let config = r#"{"num_hidden_layers":48,"num_attention_heads":20,"num_key_value_heads":4,"head_dim":128}"#;
+        for (name, role, bytes) in [
+            ("model.safetensors", "model", "x"),
+            ("config.json", "config", config),
+            ("tokenizer.json", "tokenizer", "{}"),
+        ] {
+            std::fs::write(models.join(format!("{prefix}{name}")), bytes).unwrap();
+            text += &format!(
+                "[[model.file]]\nname = \"{prefix}{name}\"\nrole = \"{role}\"\nurl = \"https://x/{name}\"\nsha256 = \"{}\"\nbytes = {}\n",
+                "a".repeat(64),
+                bytes.len()
+            );
+        }
+        let c = Catalog::parse(&text).unwrap();
+        let folder = hf_folder(c.get("q").unwrap(), &models, &tmp.join("work")).unwrap();
+        (c, folder)
+    }
+
+    /// The tensor-parallel size of that model on 8 GPUs, which its 20
+    /// heads don't split over.
+    #[cfg(unix)]
+    fn tensor_parallel_on_8_gpus(prefix: &str) -> Option<String> {
+        let tmp = std::env::temp_dir().join(format!("ai-engines-heads-{prefix}-{}", std::process::id()));
+        let (c, folder) = a_model_of_20_heads("vllm", prefix, &tmp);
+        let opts = ServeOptions { nvidia_gpus: vec![L40S; 8], ..ServeOptions::default() };
+        let l = launch_for(c.get("q").unwrap(), &folder, &opts, &bins(), 1).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        after(&l.args, "--tensor-parallel-size").map(str::to_string)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vllm_splits_a_model_read_through_links_as_its_heads_allow() {
+        assert_eq!(tensor_parallel_on_8_gpus("safetensors__").as_deref(), Some("4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vllm_splits_a_model_read_where_it_is_as_its_heads_allow() {
+        assert_eq!(tensor_parallel_on_8_gpus("").as_deref(), Some("4"));
+    }
+
+    /// launch_for gives MLX a command line on such a Mac alone.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn mlx_sizes_its_prompt_caches_by_the_config_it_reads_through_links() {
+        for prefix in ["", "mlx__"] {
+            let tmp = std::env::temp_dir().join(format!("ai-engines-mlx-{prefix}-{}", std::process::id()));
+            let (c, folder) = a_model_of_20_heads("mlx", prefix, &tmp);
+            let l = launch_for(c.get("q").unwrap(), &folder, &ServeOptions::default(), &bins(), 1).unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
+            // 48 layers of 4 heads of 128 keys and values, in 16 bits.
+            let want = (16_384 + 4 * 256) * (48 * 2 * 4 * 128) * 2u64;
+            assert_eq!(after(&l.args, "--prompt-cache-bytes"), Some(want.to_string().as_str()), "{prefix}");
+        }
+    }
+
     #[test]
     fn vllm_without_its_program_is_an_error() {
         let c = vllm_catalog();
@@ -1852,6 +1935,33 @@ mod tests {
         let l = launch_for(qwen, Path::new("/m"), &four, &bins(), 1).unwrap();
         assert_eq!(after(&l.args, "-c"), Some("16384"));
         assert!(!l.args.contains(&"-np".to_string()));
+    }
+
+    /// The tokens one request may take of a llama-server with 8 slots
+    /// sized from the room, as its command line says: the per-slot limit,
+    /// else its whole cache.
+    fn one_request_of_8_sized_slots(opts: ServeOptions) -> Option<u32> {
+        let c = catalog();
+        let opts = ServeOptions { slots: Some(8), ..opts };
+        let l = launch_for(c.get("qwen").unwrap(), Path::new("/m"), &opts, &bins(), 1).unwrap();
+        assert_eq!(after(&l.args, "-np"), Some("8"));
+        let cache = last_value(l.args.iter(), &["-c", "--ctx-size"]);
+        last_value(l.args.iter(), &["--kv-unified-per-slot"]).or(cache)?.parse().ok()
+    }
+
+    #[test]
+    fn a_context_set_in_the_configs_args_is_what_a_request_gets_with_sized_slots() {
+        for args in [["-c", "65536"], ["--ctx-size", "65536"], ["-c", "8192"], ["-c", "0"]] {
+            let opts = ServeOptions { args: args.map(String::from).to_vec(), ..ServeOptions::default() };
+            assert_eq!(one_request_of_8_sized_slots(opts), args[1].parse().ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_context_set_by_the_configs_context_is_what_a_request_gets_with_sized_slots() {
+        let opts = ServeOptions { context: Some(65_536), ..ServeOptions::default() };
+        assert_eq!(one_request_of_8_sized_slots(opts), Some(65_536));
+        assert_eq!(one_request_of_8_sized_slots(ServeOptions::default()), Some(CHAT_CONTEXT));
     }
 
     #[test]

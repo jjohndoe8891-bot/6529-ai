@@ -131,6 +131,12 @@ pub struct ChampionFile {
     /// as the founder names it: the principal its chain records are under.
     #[serde(default)]
     pub identity: Option<String>,
+    /// The IDENTITY_CREATE that makes it, until the finalized block holds
+    /// it, and the chain's time from which no block takes it.
+    #[serde(default)]
+    pub identity_tx: Option<String>,
+    #[serde(default)]
+    pub identity_until: Option<u64>,
     /// The founder's identity, the principal its CHAMPION_CREATE and
     /// CHAMPION_UPDATE are signed under by this computer's chain wallet.
     #[serde(default)]
@@ -436,6 +442,8 @@ impl Champions {
             chain_create_tx: None,
             roots: Vec::new(),
             identity: None,
+            identity_tx: None,
+            identity_until: None,
             founder_identity: None,
         };
         let champion = Arc::new(Champion {
@@ -566,6 +574,8 @@ pub struct Sent {
     pub op: &'static str,
     pub tx_id: B32,
     pub max_fee: u128,
+    /// The chain's time from which no block takes it, Unix ms.
+    pub expires_at: u64,
 }
 
 /// Drafts `body` for the champion's wallet through the chain's node,
@@ -600,7 +610,7 @@ pub async fn send_body(
     }
     let chain_now = d.chain_now_fresh().await.map_err(|e| format!("the chain's time: {e}"))?;
     let prepared = register::prepare_as(&api, &network, &c.address, principal, body, d.draft_limits(chain_now)).await?;
-    let max_fee = prepared.tx.header.max_fee;
+    let (max_fee, expires_at) = (prepared.tx.header.max_fee, prepared.tx.header.expires_at);
     let now = now_ms();
     // The chain refuses a frozen or paused champion's transactions, and
     // one past its daily cap, at no fee: said here first, by name.
@@ -653,7 +663,7 @@ pub async fn send_body(
         return Err("the node took the transaction under another txId".into());
     }
     d.note_body(op, &prepared.tx.body, &c.address, &id, true);
-    Ok(Sent { op, tx_id: id, max_fee })
+    Ok(Sent { op, tx_id: id, max_fee, expires_at })
 }
 
 /// Wakes each champion whose time has come, at most [`MAX_WAKING`] at once,

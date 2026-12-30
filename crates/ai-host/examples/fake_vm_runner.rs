@@ -4,7 +4,8 @@
 //! command on this computer in a folder that stands for the workspace, and
 //! keeps the runner's other rules: `CONNECT` only to the agent's port,
 //! `{"event":"started"}` on its standard output, and an exit when its
-//! standard input closes or the guest powers off. A kernel whose file name
+//! standard input closes, the guest powers off or the VM sleeps. A wake
+//! starts a new agent, which knows no process of before. A kernel whose file name
 //! ends in `refuse-me` makes it refuse the config, as the runner refuses
 //! one past its limits.
 
@@ -130,9 +131,17 @@ mod unix {
         std::fs::create_dir_all(&workspace).unwrap();
         let _ = std::fs::remove_file(&config.vsock_socket);
         let listener = UnixListener::bind(&config.vsock_socket).unwrap();
-        // The parent closes standard input to stop the VM.
-        thread::spawn(|| {
-            let _ = io::copy(&mut io::stdin(), &mut io::sink());
+        // The parent closes standard input to stop the VM, and writes
+        // `sleep` to save it.
+        let state = config.state_file.clone();
+        thread::spawn(move || {
+            for line in io::stdin().lines().map_while(Result::ok) {
+                if line == "sleep" {
+                    std::fs::write(&state, "state").unwrap();
+                    event(r#"{"event":"slept"}"#);
+                    break;
+                }
+            }
             std::process::exit(0);
         });
         event(r#"{"event":"started"}"#);

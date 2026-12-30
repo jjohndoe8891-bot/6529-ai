@@ -169,7 +169,9 @@ On the chain, a champion is a 6529 identity whose one wallet is the
 champion's, keyType 1, and that wallet must have signed on the chain:
 its claim of its first funds does that. "Make its identity" sends the
 champion's own IDENTITY_CREATE from its wallet, which makes that identity
-and is the wallet's first signature; the fee comes from its balance. The
+and is the wallet's first signature; the fee comes from its balance. One
+that failed, or that no block took by its end date, is forgotten, and the
+founder can send another. The
 service finds the identity the chain binds the champion's wallet to, and
 the one it binds this computer's chain wallet to, the founder's, and
 keeps them. Where it finds none, the founder names them in the page. From rule version 7 no

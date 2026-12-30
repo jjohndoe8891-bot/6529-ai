@@ -999,6 +999,8 @@ mod tests {
             chain_create_tx: None,
             roots: Vec::new(),
             identity: None,
+            identity_tx: None,
+            identity_until: None,
             founder_identity: None,
         }
     }

@@ -352,29 +352,54 @@ async fn clean_up(runner: &dyn Runner, cfg: &Config, state: &Path) {
         .map(|c| c.workspaces_dir.clone().unwrap_or_else(|| state.join("sessions")))
         .collect();
     for sessions in folders {
-        let Ok(entries) = std::fs::read_dir(&sessions) else { continue };
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if entry.file_name() == ai_host::template::TEMPLATES_DIR {
-                // Snapshots of booted guests: a cache that outlives the helper.
+        clear_sessions(runner, &sessions).await;
+    }
+}
+
+/// Removes what a run before left in the sessions folder `sessions`, but
+/// for sleeping sessions and templates.
+async fn clear_sessions(runner: &dyn Runner, sessions: &Path) {
+    let Ok(entries) = std::fs::read_dir(sessions) else { return };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if entry.file_name() == ai_host::template::TEMPLATES_DIR {
+            // Snapshots of booted guests: a cache that outlives the helper.
+            continue;
+        }
+        if let Ok(id) = ai_host::SessionId::new(&entry.file_name().to_string_lossy()) {
+            let paths = ai_host::SessionPaths::new(&sessions.to_string_lossy(), &id);
+            if ai_host::sleep::sleeping(&paths) {
+                log::info!("session {id} sleeps in {}, and stays for its wake", dir.display());
                 continue;
             }
-            if let Ok(id) = ai_host::SessionId::new(&entry.file_name().to_string_lossy()) {
-                let paths = ai_host::SessionPaths::new(&sessions.to_string_lossy(), &id);
-                if ai_host::sleep::sleeping(&paths) {
-                    log::info!("session {id} sleeps in {}, and stays for its wake", dir.display());
-                    continue;
-                }
-            }
-            let mount = dir.join("workspace");
-            let umount = ai_host::HostCommand::privileged("umount", [mount.to_string_lossy().into_owned()]);
-            let _ = runner.run(&umount, b"", Some(std::time::Duration::from_secs(30))).await;
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => log::info!("removed {}, which a run before left", dir.display()),
-                Err(e) => log::warn!("cannot remove {}, which a run before left: {e}", dir.display()),
-            }
+        }
+        if !of_a_session(&dir) {
+            log::warn!("{} is in the sessions folder and no session's; it stays", dir.display());
+            continue;
+        }
+        let mount = dir.join("workspace");
+        let umount = ai_host::HostCommand::privileged("umount", [mount.to_string_lossy().into_owned()]);
+        let _ = runner.run(&umount, b"", Some(std::time::Duration::from_secs(30))).await;
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => log::info!("removed {}, which a run before left", dir.display()),
+            Err(e) => log::warn!("cannot remove {}, which a run before left: {e}", dir.display()),
         }
     }
+}
+
+/// Whether `dir`, in a sessions folder, is a session's, or the jailer's or
+/// the warm pool's: `workspaces_dir` can name a folder that holds more. A
+/// session cut off as it was made or removed leaves any of its files, or none.
+fn of_a_session(dir: &Path) -> bool {
+    const OWN: [&str; 2] = [ai_host::jailer::JAIL_DIR, ai_host::template::POOL_DIR];
+    const FILES: [&str; 7] =
+        ["workspace.ext4", "workspace", "staging", "bundle", "runsc.pid", "console.log", "sleep.json"];
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    if OWN.contains(&name.as_ref()) {
+        return true;
+    }
+    let empty = || std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+    ai_host::SessionId::new(&name).is_ok() && (FILES.iter().any(|f| dir.join(f).exists()) || empty())
 }
 
 /// Kills every process in the cgroups under `root`, then removes them,
@@ -404,6 +429,67 @@ fn kill_cgroups(root: &Path) {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    /// Runs nothing, and keeps the command lines.
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<String>>);
+
+    impl ai_host::Runner for Recorder {
+        fn run<'a>(
+            &'a self,
+            cmd: &'a ai_host::HostCommand,
+            _: &'a [u8],
+            _: Option<std::time::Duration>,
+        ) -> ai_host::BoxFuture<'a, std::io::Result<ai_host::runner::CommandOutput>> {
+            self.0.lock().unwrap().push(cmd.shell_line());
+            Box::pin(async { Ok(ai_host::runner::CommandOutput { code: Some(0), ..Default::default() }) })
+        }
+    }
+
+    /// Which of `paths`, files named under a sessions folder, are left once
+    /// the helper cleaned it, and what it unmounted there.
+    async fn left_after_clearing<'a>(tag: &str, paths: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("ai-service-clear-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for p in paths {
+            std::fs::create_dir_all(dir.join(p).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(p), "x").unwrap();
+        }
+        let runner = Recorder::default();
+        super::clear_sessions(&runner, &dir).await;
+        let left = paths.iter().copied().filter(|p| dir.join(p).exists()).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut unmounted: Vec<String> =
+            runner.0.into_inner().unwrap().iter().map(|l| l.replace(&*dir.to_string_lossy(), "")).collect();
+        unmounted.sort();
+        (left, unmounted)
+    }
+
+    #[tokio::test]
+    async fn folders_that_are_no_sessions_stay_when_the_helper_clears_its_sessions_folder() {
+        let theirs = ["My Photos/a.jpg", "projects/notes.txt", "this-computer/etc/hostname", ".Trash/b.txt"];
+        let (left, unmounted) = left_after_clearing("theirs", &theirs).await;
+        assert_eq!(left, theirs);
+        assert!(unmounted.is_empty(), "{unmounted:?}");
+    }
+
+    #[cfg(unix)] // the commands are checked with their Linux paths
+    #[tokio::test]
+    async fn what_sessions_left_goes_when_the_helper_clears_its_sessions_folder() {
+        let left = [
+            "s-1/workspace.ext4",
+            "s-2/bundle/config.json",
+            "s-3/console.log",
+            ".jail/firecracker/s-4/rootfs.ext4",
+            ".pool/p1-0.console.log",
+            ".templates/3b5942d73ea00a86/key.json",
+        ];
+        let (stays, unmounted) = left_after_clearing("sessions", &left).await;
+        assert_eq!(stays, [".templates/3b5942d73ea00a86/key.json"]);
+        for s in ["s-1", "s-2", "s-3"] {
+            assert!(unmounted.contains(&format!("umount /{s}/workspace")), "{unmounted:?}");
+        }
+    }
 
     fn unit(name: &str) -> String {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/release/linux");

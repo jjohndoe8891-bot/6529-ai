@@ -551,8 +551,22 @@ begin
   if I = 0 then
     Exit;
   S := Copy(S, 1, I - 1);
-  StringChangeEx(S, '\\', '\', True);
-  Result := S;
+  // service.ps1 writes the file in ASCII: any other character is \u and
+  // four hex digits, and so is an apostrophe.
+  I := 1;
+  while I <= Length(S) do
+    if (S[I] = '\') and (Copy(S, I + 1, 1) = 'u') then
+    begin
+      Result := Result + Chr(StrToInt('$' + Copy(S, I + 2, 4)));
+      I := I + 6;
+    end
+    else
+    begin
+      if S[I] = '\' then
+        I := I + 1;
+      Result := Result + Copy(S, I, 1);
+      I := I + 1;
+    end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

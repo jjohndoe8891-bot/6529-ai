@@ -68,8 +68,17 @@ pub fn model_shape(model: &ModelDescriptor, dir: &Path) -> Option<HfShape> {
         return None;
     }
     let prefix = crate::catalog::hf_prefix(&model.files)?;
-    let path = dir.join(format!("{prefix}config.json"));
-    if std::fs::metadata(&path).ok()?.len() > MAX_CONFIG_BYTES {
+    config_shape(&dir.join(format!("{prefix}config.json")))
+}
+
+/// The same from the folder vLLM or MLX itself reads, where the file is
+/// `config.json` whatever its prefix in the model's flat folder.
+pub fn folder_shape(folder: &Path) -> Option<HfShape> {
+    config_shape(&folder.join("config.json"))
+}
+
+fn config_shape(path: &Path) -> Option<HfShape> {
+    if std::fs::metadata(path).ok()?.len() > MAX_CONFIG_BYTES {
         return None;
     }
     shape_of(&std::fs::read(path).ok()?)

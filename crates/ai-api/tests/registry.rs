@@ -799,6 +799,46 @@ async fn through_kubo_a_fetch_resumes_and_pins_each_file() {
     assert!(k.lock().unwrap().adds.is_empty(), "a file that came through Kubo is in it already");
 }
 
+/// Fetches the chat model through Kubo, with its weights on disk already
+/// or not, as after a fetch that stopped between its two files. Returns
+/// the files Kubo sent, whether the status says the model is pinned, and
+/// the files pinned for it.
+async fn fetched_through_kubo(tag: &str, weights_on_disk: bool) -> (Vec<&'static str>, bool, Vec<&'static str>) {
+    let f = Fixture::new();
+    let k = Arc::new(Mutex::new(KuboState { blocks: f.blocks.clone(), ..KuboState::default() }));
+    let addr = kubo(k.clone()).await;
+    let gw = gateway(gateway_with(&f)).await;
+    let env = setup(tag, IndexRef::Cid(f.index_cid.clone()), vec![gw]).await;
+    if weights_on_disk {
+        env.fetch("chat").await;
+        std::fs::remove_file(env.path("chat", "LICENSE")).unwrap();
+    }
+    env.offers.set_ipfs(Some(ipfs_offer(addr, 10_000_000)));
+    let v = env.fetch("chat").await;
+    assert_eq!((&v["fetch"]["state"], &v["fetch"]["via"]), (&json!("fetched"), &json!("kubo")), "{v}");
+    let v = env.added("chat").await;
+    let seen = k.lock().unwrap().seen.clone();
+    let pins = env.pins();
+    let files = |has: &dyn Fn(&str) -> bool| {
+        ["chat.gguf", "LICENSE"].into_iter().filter(|name| has(&f.cid_of(name))).collect::<Vec<_>>()
+    };
+    let sent = files(&|cid| seen.iter().any(|s| s.starts_with("cat?") && s.contains(cid)));
+    let pinned = files(&|cid| pins.contains(&(cid.to_string(), "model chat".to_string())));
+    (sent, v["fetch"]["pinned"] == true, pinned)
+}
+
+#[tokio::test]
+async fn a_fetch_through_kubo_pins_the_files_that_were_on_disk_already() {
+    let got = fetched_through_kubo("kubo-rest", true).await;
+    assert_eq!(got, (vec!["LICENSE"], true, vec!["chat.gguf", "LICENSE"]));
+}
+
+#[tokio::test]
+async fn a_fetch_of_every_file_through_kubo_pins_them_all() {
+    let got = fetched_through_kubo("kubo-all", false).await;
+    assert_eq!(got, (vec!["chat.gguf", "LICENSE"], true, vec!["chat.gguf", "LICENSE"]));
+}
+
 #[tokio::test]
 async fn a_fetch_that_starts_before_kubo_answers_waits_for_it_and_dials_the_peers() {
     // The IPFS offer hands out Kubo's client while Kubo starts, so a model

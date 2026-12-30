@@ -2704,4 +2704,46 @@ pub(crate) mod tests {
             running_detail(&gvisor, range, proxy).starts_with("up to 4 sessions in gVisor, on its systrap platform, ")
         );
     }
+
+    /// The backends of two gVisor offers, made one after the other in this
+    /// process as each turns on, with their images in `images` of the data
+    /// folder. A session of the first offer keeps the root folder of this
+    /// computer's image open meanwhile. Returns what it then reads there,
+    /// or None on a computer whose layout gives no such image.
+    #[cfg(target_os = "linux")]
+    fn read_after_another_offer_starts(tag: &str, images: [&str; 2]) -> Option<std::io::Result<String>> {
+        use std::os::fd::AsRawFd;
+        let data = std::env::temp_dir().join(format!("ai-service-host-image-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let turn_on = |images: &str| {
+            let cfg = HostConfig {
+                backend: Some(Isolation::Gvisor),
+                images_dir: Some(data.join(images)),
+                ..HostConfig::default()
+            };
+            backend(&cfg, None, &data, ProcessRunner::default(), Offers::new(), None, Default::default());
+        };
+        turn_on(images[0]);
+        let root = data.join(images[0]).join(ai_host::helper::HOST_IMAGE);
+        let read = std::fs::File::open(&root).ok().map(|session| {
+            turn_on(images[1]);
+            std::fs::read_to_string(format!("/proc/self/fd/{}/etc/hostname", session.as_raw_fd()))
+        });
+        std::fs::remove_dir_all(&data).unwrap();
+        read
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_on_this_computers_image_keeps_its_root_when_the_other_offer_starts() {
+        let Some(read) = read_after_another_offer_starts("shared", ["images", "images"]) else { return };
+        assert_eq!(read.unwrap(), "session\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_on_this_computers_image_keeps_its_root_when_an_offer_with_other_images_starts() {
+        let Some(read) = read_after_another_offer_starts("apart", ["images", "images-2"]) else { return };
+        assert_eq!(read.unwrap(), "session\n");
+    }
 }

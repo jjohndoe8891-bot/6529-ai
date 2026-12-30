@@ -647,8 +647,48 @@ func run(_ path: String) -> Never {
 
 var signalSources: [DispatchSourceSignal] = []
 
-/// The config rules on made-up configs in a temporary folder, for the
-/// tests that need no VM.
+/// Whether the guest's end of a relay sees that the host hung up, within 3
+/// seconds, after the host wrote as much as the relay takes, at most 4 MiB,
+/// to a guest that reads it or doesn't.
+func passesAHangUp(guestReads: Bool) -> Bool {
+  var host: [Int32] = [-1, -1]
+  var guest: [Int32] = [-1, -1]
+  guard socketpair(AF_UNIX, SOCK_STREAM, 0, &host) == 0, socketpair(AF_UNIX, SOCK_STREAM, 0, &guest) == 0 else {
+    return false
+  }
+  join(host[1], guest[1]) {}
+  let end = guest[0]
+  if guestReads {
+    Thread {
+      var buf = [UInt8](repeating: 0, count: 64 * 1024)
+      while read(end, &buf, buf.count) > 0 {}
+    }.start()
+  }
+  _ = fcntl(host[0], F_SETFL, O_NONBLOCK)
+  let chunk = [UInt8](repeating: 0, count: 64 * 1024)
+  var sent = 0
+  var full = 0
+  while full < 5 && sent < 4 << 20 {
+    let n = write(host[0], chunk, chunk.count)
+    if n > 0 {
+      sent += n
+      full = 0
+    } else {
+      full += 1
+      usleep(50_000)
+    }
+  }
+  close(host[0])
+  for _ in 0..<60 {
+    var p = pollfd(fd: end, events: Int16(POLLIN), revents: 0)
+    if poll(&p, 1, 50) > 0 && p.revents & Int16(POLLHUP) != 0 { return true }
+    usleep(50_000)
+  }
+  return false
+}
+
+/// The config rules on made-up configs in a temporary folder, and the
+/// relay between two pairs of sockets, for the tests that need no VM.
 func selfTest() -> Never {
   let fm = FileManager.default
   let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("6529-ai-vm-test-\(getpid())")
@@ -732,8 +772,15 @@ func selfTest() -> Never {
   let openOk = open.contains { $0.contains("others can write to its folder \(session)") }
   print("\(openOk ? "ok  " : "FAIL") a folder others can write to\(openOk ? "" : ": got \(open)")")
   if !openOk { failed += 1 }
+  signal(SIGPIPE, SIG_IGN)
+  for (name, reads) in [("a hang-up behind input the guest reads", true), ("a hang-up behind input the guest doesn't read", false)] {
+    let ok = passesAHangUp(guestReads: reads)
+    print("\(ok ? "ok  " : "FAIL") \(name)\(ok ? "" : ": the guest never saw it")")
+    if !ok { failed += 1 }
+  }
   try? fm.removeItem(atPath: dir)
-  print(failed == 0 ? "all \(cases.count + 1) passed" : "\(failed) of \(cases.count + 1) failed")
+  let total = cases.count + 3
+  print(failed == 0 ? "all \(total) passed" : "\(failed) of \(total) failed")
   exit(failed == 0 ? 0 : 1)
 }
 

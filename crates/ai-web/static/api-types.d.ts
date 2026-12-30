@@ -793,9 +793,9 @@ doneBytes: number, totalBytes: number, via: FetchVia | null,
  */
 detail: string | null, 
 /**
- * After a fetch through Kubo, the files that came through it are
- * pinned; after one through the gateways, or of files on disk
- * already, every file was added to Kubo and pinned.
+ * Every file is pinned: after a fetch through Kubo those that came
+ * through it, and those from the gateways or on disk already once
+ * they were added to Kubo.
  */
 pinned: boolean, };
 
