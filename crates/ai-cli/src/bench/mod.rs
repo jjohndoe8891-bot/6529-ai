@@ -1135,4 +1135,175 @@ mod tests {
         run.machine = Machine { os: "macos".into(), arch: "aarch64".into(), ..Machine::default() };
         assert_eq!(default_name(&run), PathBuf::from("bench-macos-aarch64-2026-11-29.json"));
     }
+
+    /// A stand-in for the service: it answers the identity check, images,
+    /// session calls and streamed chats with the token of `run/api.json`.
+    /// At the request `crash_at`, counted from 1 among those to `path`, it
+    /// drops the connection and comes back as another process with a new
+    /// token, as systemd starts a killed service again.
+    struct StandIn {
+        data: PathBuf,
+        port: u16,
+        path: &'static str,
+        crash_at: u32,
+        /// The process now, and the requests to `path` so far.
+        now: std::sync::Mutex<(u32, u32)>,
+    }
+
+    impl StandIn {
+        fn start(name: &str, path: &'static str, crash_at: u32) -> std::sync::Arc<StandIn> {
+            let data = std::env::temp_dir().join(format!("ai-cli-bench-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&data);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let s = std::sync::Arc::new(StandIn { data, port, path, crash_at, now: std::sync::Mutex::new((1, 0)) });
+            s.write_info(1);
+            let server = s.clone();
+            std::thread::spawn(move || {
+                for socket in listener.incoming().flatten() {
+                    let server = server.clone();
+                    std::thread::spawn(move || server.answer(socket));
+                }
+            });
+            s
+        }
+
+        fn write_info(&self, process: u32) {
+            let info = ai_api::ApiInfo {
+                url: format!("http://127.0.0.1:{}", self.port),
+                token: format!("token-{process}"),
+                pid: process,
+                api: ai_api::discovery::API_VERSION,
+            };
+            ai_api::write_api_info(&self.data, &info).unwrap();
+        }
+
+        async fn connect(&self) -> Service {
+            Service::new(&self.data, Api::connect(&self.data).await.unwrap())
+        }
+
+        fn answer(&self, mut socket: std::net::TcpStream) {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+                lines.push(line.trim().to_string());
+            }
+            let header = |name: &str| {
+                lines.iter().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                })
+            };
+            let length = header("content-length").and_then(|n| n.parse().ok()).unwrap_or(0);
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let target = lines[0].split(' ').nth(1).unwrap().to_string();
+
+            let mut now = self.now.lock().unwrap();
+            let token = format!("token-{}", now.0);
+            let (mut status, mut kind) = ("200 OK", "application/json");
+            let text = if let Some(hex) = target.strip_prefix("/ai/v1/identity?challenge=") {
+                let challenge: Vec<u8> =
+                    (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+                let challenge: [u8; 32] = challenge.try_into().unwrap();
+                json!({"hmac": ai_api::identity_hmac(&token, &challenge)}).to_string()
+            } else if header("authorization") != Some(format!("Bearer {token}")) {
+                status = "401 Unauthorized";
+                json!({"error": {"message": "wrong token"}}).to_string()
+            } else {
+                if target == self.path {
+                    now.1 += 1;
+                    if now.1 == self.crash_at {
+                        now.0 += 1;
+                        self.write_info(now.0);
+                        return;
+                    }
+                }
+                match target.as_str() {
+                    "/v1/images/generations" => json!({"data": [{"b64_json": "iVBORw0KGgoAAAA="}]}).to_string(),
+                    "/v1/chat/completions" => {
+                        kind = "text/event-stream";
+                        let piece = json!({"choices": [{"delta": {"content": "a"}}]});
+                        let usage = json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2}});
+                        format!("data: {piece}\n\ndata: {piece}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+                    }
+                    _ => json!({"served": true, "engineState": "ready"}).to_string(),
+                }
+            };
+            drop(now);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.data);
+        }
+    }
+
+    #[tokio::test]
+    async fn images_and_session_calls_that_a_service_answers_are_timed() {
+        let s = StandIn::start("timed", "", 0);
+        let api = s.connect().await;
+        let runs = images(&api, "m").await;
+        assert!(runs.iter().all(|r| r.error.is_none() && r.size.is_some()), "{runs:?}");
+        timed(&api, "/ai/v1/vm/sessions", json!({})).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_image_during_which_the_service_started_again_is_an_error() {
+        let s = StandIn::start("image-crash", "/v1/images/generations", 1);
+        let api = s.connect().await;
+        let runs = images(&api, "m").await;
+        assert_eq!(api.pid(), 2, "the bench connected to the new process");
+        assert!(runs[0].error.as_deref().is_some_and(|e| e.contains("started again")), "{runs:?}");
+        assert_eq!(runs[1].error, None, "the next image is measured as ever");
+    }
+
+    #[tokio::test]
+    async fn a_session_call_during_which_the_service_started_again_is_an_error() {
+        let s = StandIn::start("session-crash", "/ai/v1/vm/sessions", 1);
+        let api = s.connect().await;
+        let got = timed(&api, "/ai/v1/vm/sessions", json!({})).await;
+        assert!(got.as_ref().is_err_and(|e| e.contains("started again")), "{got:?}");
+        timed(&api, "/ai/v1/vm/sessions", json!({})).await.unwrap();
+    }
+
+    fn errors_of(c: &ChatResult) -> Vec<Vec<String>> {
+        c.levels.iter().map(|l| l.requests.iter().filter_map(|r| r.error.clone()).collect()).collect()
+    }
+
+    #[tokio::test]
+    async fn chat_levels_of_a_service_that_keeps_running_have_no_errors() {
+        let s = StandIn::start("chat", "", 0);
+        let api = s.connect().await;
+        let o = Options { streams: vec![2, 3, 4], ..Options::default() };
+        let c = chat(&api, "m", &o).await;
+        assert!(errors_of(&c).iter().all(Vec::is_empty), "{:?}", errors_of(&c));
+        assert_eq!(c.levels.iter().map(|l| l.summary.ok).collect::<Vec<_>>(), [2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn chat_levels_after_the_service_started_again_are_measured() {
+        // The request after the short first reply, in the first level.
+        let s = StandIn::start("chat-crash", "/v1/chat/completions", 2);
+        let api = s.connect().await;
+        let o = Options { streams: vec![2, 3, 4], ..Options::default() };
+        let c = chat(&api, "m", &o).await;
+        let errors = errors_of(&c);
+        assert!(!errors[0].is_empty(), "the level the service stopped in keeps its error");
+        assert!(errors[1].is_empty() && errors[2].is_empty(), "{errors:?}");
+    }
 }

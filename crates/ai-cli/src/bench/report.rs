@@ -757,4 +757,41 @@ mod tests {
         );
         assert!(t.contains("| c8i.xlarge | qwen3-0.6b | fits | - | - | yes |"), "{t}");
     }
+
+    /// The answers table's row of a second run, beside a first: each reply
+    /// is its text, whether it is right, and whether it failed.
+    fn second_row(first: &[(&str, bool, bool)], second: &[(&str, bool, bool)]) -> String {
+        let of = |label: &str, replies: &[(&str, bool, bool)]| {
+            let mut r = run();
+            r.settings.label = Some(label.into());
+            let replies = replies.iter().enumerate().map(|(i, (text, right, failed))| Answer {
+                id: i as u32,
+                text: text.to_string(),
+                right: *right,
+                error: failed.then(|| "HTTP 503".to_string()),
+            });
+            r.answers.push(AnswersResult { model: "qwen3-0.6b".into(), replies: replies.collect() });
+            r
+        };
+        let t = answers_table(&[of("one", first), of("two", second)]);
+        t.lines().last().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn answered_questions_are_compared_with_the_first_runs() {
+        let row =
+            second_row(&[("4", true, false), ("no", false, false)], &[("4", true, false), ("nope", false, false)]);
+        assert!(row.ends_with("| 1 of 2 | 1 of 2 | 2 of 2 | 0 |"), "{row}");
+    }
+
+    #[test]
+    fn a_question_that_failed_in_either_run_is_not_the_same() {
+        let failed = ("", false, true);
+        let row = second_row(&[("4", true, false), failed], &[("4", true, false), failed]);
+        assert!(row.ends_with("| 1 of 2 | 1 of 2 | 1 of 2 | 1 |"), "both failed: {row}");
+        let row = second_row(&[("4", true, false), ("no", false, false)], &[("4", true, false), failed]);
+        assert!(row.ends_with("| 1 of 2 | 1 of 2 | 1 of 2 | 1 |"), "the second failed: {row}");
+        let row = second_row(&[("4", true, false), failed], &[("4", true, false), ("no", false, false)]);
+        assert!(row.ends_with("| 1 of 2 | 1 of 2 | 1 of 2 | 0 |"), "the first failed: {row}");
+    }
 }

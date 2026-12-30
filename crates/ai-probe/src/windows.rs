@@ -174,4 +174,67 @@ HKEY_LOCAL_MACHINE\\HARDWARE\\DESCRIPTION\\System\\BIOS\r
         assert_eq!(parse_battery_status("4\r\n"), Some(true));
         assert_eq!(parse_battery_status("2\r\n1\r\n"), Some(true));
     }
+
+    /// Set in the copies of this test program that [`reason_with`] starts.
+    #[cfg(unix)]
+    const PRINT: &str = "AI_PROBE_TEST_WINDOWS";
+
+    /// Not a test by itself: asks the stand-in PowerShell in SystemRoot as
+    /// the probe does, and prints why VMs are or aren't suggested.
+    #[cfg(unix)]
+    #[test]
+    fn a_windows_pc_with_a_stand_in_powershell() {
+        if std::env::var_os(PRINT).is_none() {
+            return;
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        let profile = ai_types::MachineProfile {
+            os: ai_types::Os::Windows,
+            virtualization: virtualization(deadline),
+            ..Default::default()
+        };
+        let vm = crate::suggest(&profile).into_iter().find(|s| s.offer == ai_types::Offer::Vm).expect("an answer");
+        println!("\nREASON {}: {}", vm.suggested, vm.reason);
+    }
+
+    /// Whether VMs are suggested, and why, on a PC whose PowerShell runs `script`.
+    #[cfg(unix)]
+    fn reason_with(name: &str, script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ai-probe-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("a folder");
+        // One file name here, as Unix doesn't split at a backslash.
+        let program = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("the stand-in");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("its mode");
+        let out = std::process::Command::new(std::env::current_exe().expect("this test program"))
+            .args(["--exact", "--nocapture", "windows::tests::a_windows_pc_with_a_stand_in_powershell"])
+            .env(PRINT, "1")
+            .env("SystemRoot", &root)
+            .output()
+            .expect("a copy of this program");
+        let _ = std::fs::remove_dir_all(&root);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.lines().find_map(|l| l.strip_prefix("REASON ")).unwrap_or_else(|| panic!("{text}")).to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_powershell_that_answers_says_whether_the_platform_is_on_or_off() {
+        let on = reason_with("on", "echo 64; echo 112");
+        assert!(on.starts_with("true: agents' work sessions run in Linux VMs through OpenVMM"), "{on}");
+        let off = reason_with("off", "echo 64");
+        assert!(
+            off.starts_with("false: agents' work sessions need Windows Hypervisor Platform, which is off"),
+            "{off}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_powershell_is_not_reported_as_the_platform_being_off() {
+        let slow = reason_with("slow", "sleep 3; echo 112");
+        assert!(!slow.contains("which is off"), "{slow}");
+        assert!(slow.contains("didn't say"), "{slow}");
+    }
 }

@@ -128,4 +128,82 @@ mod tests {
         assert!(!trees.contains_key(&(u32::MAX - 1)));
         assert!(process_trees(&[]).is_empty());
     }
+
+    /// Set in the copies of this test program that [`a_program_with_threads`] starts.
+    #[cfg(target_os = "linux")]
+    const THREADS: &str = "AI_PROBE_TEST_THREADS";
+
+    /// Not a test by itself: the program the two tests below measure. It
+    /// starts as many threads as `THREADS` says, prints a line, and waits
+    /// until its standard input closes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_with_threads() {
+        let Some(threads) = std::env::var(THREADS).ok().and_then(|n| n.parse::<usize>().ok()) else { return };
+        let started = std::sync::Arc::new(std::sync::Barrier::new(threads + 1));
+        for _ in 0..threads {
+            let started = started.clone();
+            std::thread::spawn(move || {
+                started.wait();
+                std::thread::park();
+            });
+        }
+        started.wait();
+        println!("ready");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+
+    /// Starts a program with `threads` threads more than it has by itself.
+    /// Gives what its tree holds, and its resident memory as the kernel
+    /// says it, in bytes.
+    #[cfg(target_os = "linux")]
+    fn measured(threads: usize) -> (ProcessTree, u64) {
+        use std::io::BufRead;
+        use std::process::Stdio;
+        let mut child = std::process::Command::new(std::env::current_exe().expect("this test program"))
+            .args(["--exact", "--nocapture", "procs::tests::a_program_with_threads"])
+            .env(THREADS, threads.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("a child process");
+        let mut lines = std::io::BufReader::new(child.stdout.take().expect("its output")).lines();
+        // The test program writes "test ... " before it on the same line.
+        let ready = lines.any(|l| l.is_ok_and(|l| l.ends_with("ready")));
+        let pid = child.id();
+        let tree = process_trees(&[pid]).remove(&pid);
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ready, "the program didn't start");
+        let field = |name: &str| {
+            let line = status.lines().find_map(|l| l.strip_prefix(name)).unwrap_or_default();
+            line.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)
+        };
+        assert!(field("Threads:") > threads as u64, "{status}");
+        (tree.expect("its tree"), field("VmRSS:") * 1024)
+    }
+
+    /// Threads share their process's memory, so they add nothing to it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_with_many_threads_is_counted_once() {
+        let (tree, resident) = measured(32);
+        assert!(resident > 0);
+        assert!(
+            tree.resident_bytes < 2 * resident,
+            "{} bytes counted for a program that holds {resident}, as {} processes",
+            tree.resident_bytes,
+            tree.pids.len()
+        );
+        assert_eq!(tree.pids.len(), 1, "{tree:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_with_few_threads_holds_about_what_the_kernel_says() {
+        let (tree, resident) = measured(0);
+        assert!(tree.resident_bytes > resident / 2, "{tree:?}, {resident}");
+        assert!(tree.resident_bytes < 4 * resident, "{tree:?}, {resident}");
+    }
 }

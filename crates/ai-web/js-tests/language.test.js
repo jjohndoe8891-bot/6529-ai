@@ -23,6 +23,18 @@ test("an explicit language takes precedence over the browser", () => {
   assert.equal(resolveLanguage("", ["und"]), "en-US");
 });
 
+test("Bokmål is available for nb and explicit choices win", () => {
+  assert.equal(resolveLanguage("", ["nb", "en-US"]), "nb-NO");
+  assert.equal(resolveLanguage("de-DE", ["no"]), "de-DE");
+  assert.equal(resolveLanguage("", ["nn", "en-US"]), "en-US");
+  assert.equal(JSON.parse(read("locales/nb-NO.json")).page27_67, "Innstillinger");
+});
+
+test("Generic Norwegian selects Bokmål before English", () => {
+  assert.equal(resolveLanguage("", ["no", "en-US"]), "nb-NO");
+  assert.equal(resolveLanguage("", ["no-NO"]), "nb-NO");
+});
+
 test("a translation can move values, never add, drop or repeat them", () => {
   const source = "Call {v1} at {v2}";
   assert.ok(validMessage(source, "{v2} {v1}"));

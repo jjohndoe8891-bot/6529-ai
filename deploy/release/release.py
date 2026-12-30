@@ -2901,6 +2901,68 @@ def self_test_list():
              four["sequence"] > three["sequence"] and four["releases"] == three["releases"])
         case("a list breaking a rule is never signed",
              check_list({**three, "releases": three["releases"] * 2}) is not None)
+        # Dates no calendar has and a version with a leading zero: the
+        # service refuses the whole list (ai_releases::Feed::check).
+        one = three["releases"][0]
+        limits = {**three, "min_supported": "0.1.0-rc.3", "deadline": "2028-02-29T23:59:59Z"}
+        case("real dates and versions pass",
+             check_list({**limits, "releases": [{**one, "date": "2028-02-29"}],
+                         "unsafe_versions": [{"version": "0.1.0-rc.12", "reason": "Old."}]}) is None)
+        for what, wrong in (
+                ("a release on 30 February", {**limits, "releases": [{**one, "date": "2026-02-30"}]}),
+                ("published on 31 November", {**limits, "published": "2026-11-31T00:00:00Z"}),
+                ("published at 24:00", {**limits, "published": "2026-11-30T24:00:00Z"}),
+                ("a deadline on 29 February 2027", {**limits, "deadline": "2027-02-29T00:00:00Z"}),
+                ("a deadline before 1970", {**limits, "deadline": "1969-12-31T23:59:59Z"}),
+                ("the minimum version rc.03", {**limits, "min_supported": "0.1.0-rc.03"}),
+                ("the unsafe version rc.012",
+                 {**limits, "unsafe_versions": [{"version": "0.1.0-rc.012", "reason": "Old."}]})):
+            case(f"{what}: refused", check_list(wrong) is not None)
+        case("feed --date 2026-02-30: no list written",
+             refused(lambda: cmd_feed(ns(dist=str(dist), notes=str(notes), channel="test", date="2026-02-30",
+                                         out=str(tmp / "f7"))), "date is")
+             and not (tmp / "f7" / "releases.json.next").exists())
+        # The updater goes back only when the list names no release between
+        # the two, so a list cut to its size must not hide that some were.
+        def entry(v, channel):
+            files = [{"name": f"6529-ai-{v}-package-{i}.tar.gz", "size": 10 ** 8 + i, "sha256": "5" * 64}
+                     for i in range(13)]
+            return {"version": v, "channel": channel, "date": "2027-03-01", "commit": commit,
+                    "software_id": "0x" + hashlib.sha256(v.encode()).hexdigest(), "notes": "A summary. " * 40,
+                    "files": files}
+
+        def cut(later):
+            """What a list keeps with `later` test releases above 0.3.0."""
+            listed = {"format": 1, "sequence": 1, "published": "2027-03-01T00:00:00Z", "releases": [
+                *(entry(f"0.3.1-rc.{i}", "test") for i in range(later, 0, -1)), entry("0.3.0", "stable"),
+                *(entry(f"0.2.1-rc.{i}", "test") for i in range(3, 0, -1)), entry("0.2.0", "stable")]}
+            quiet(lambda: write_next(tmp / f"cut{later}", listed))
+            return [r["version"] for r in listed["releases"]]
+
+        case("a list that fits keeps every release", len(cut(5)) == 10)
+        kept = cut(40)
+        case("a list over its size drops the oldest test releases and keeps the newest and both stable ones",
+             kept[0] == "0.3.1-rc.40" and "0.3.1-rc.1" not in kept and "0.2.1-rc.1" not in kept
+             and {"0.3.0", "0.2.0"} <= set(kept))
+        case("a list over its size still names a release between two stable ones that had some",
+             any(v.startswith("0.2.1-rc.") for v in kept))
+        # The app shows the first reason the list gives a version.
+        def shown(folder, version):
+            listed = json.loads((folder / "releases.json.next").read_bytes()).get("unsafe_versions", [])
+            return [u["reason"] for u in listed if u["version"] == version]
+
+        marked = tmp / "marked"
+        shutil.copytree(feed, marked)
+        quiet(lambda: cmd_withdraw(ns(feed=str(marked), version="0.1.0-rc.3", unsafe="A first reason.")))
+        case("withdraw --unsafe: listed with its reason", shown(marked, "0.1.0-rc.3") == ["A first reason."])
+        quiet(lambda: cmd_sign_feed(ns(feed=str(marked))))
+        quiet(lambda: cmd_withdraw(ns(feed=str(marked), version="0.1.0-rc.3", unsafe="A corrected reason.")))
+        case("withdraw --unsafe again: the new reason replaces the first",
+             shown(marked, "0.1.0-rc.3") == ["A corrected reason."])
+        quiet(lambda: cmd_feed(ns(dist=str(second), notes=str(notes), channel="test", previous=str(marked),
+                                  out=str(tmp / "f8"), unsafe=["0.1.0-rc.3=A third reason.", "0.1.0-rc.1=Old."])))
+        case("feed --unsafe for a version --previous already lists: the new reason replaces it",
+             shown(tmp / "f8", "0.1.0-rc.3") == ["A third reason."] and shown(tmp / "f8", "0.1.0-rc.1") == ["Old."])
         failed += self_test_publish(feed, feed3, feed2, case, refused, ns)
         failed += self_test_cosign(tmp, dist, notes, case, refused, ns)
     return failed
