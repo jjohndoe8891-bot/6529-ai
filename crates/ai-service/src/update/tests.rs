@@ -427,6 +427,29 @@ async fn the_service_refuses_a_future_list_on_fetch_and_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// After a restart the list kept on disk speaks before anything is
+/// checked, so the view names no time of a check.
+#[tokio::test]
+async fn a_restart_with_a_kept_list_names_a_check_only_once_one_succeeds() {
+    let dir = tmp("restart-checked");
+    let newest = "You're on the newest release.";
+    let signed = verified(&feed(100, env!("CARGO_PKG_VERSION"), ("f", b"x")).canonical());
+    let server = Server::default();
+    server.set("/ai/releases.json", vec![ok(&signed.json, None)]);
+    server.set("/ai/releases.json.sig", vec![ok(&signed.sig, None)]);
+    let u = updates(server.start().await, &dir, Here::default());
+    u.check_round().await;
+    let checked = view::compose(&u);
+    assert!(checked.headline.starts_with(&format!("{newest} Checked ")), "{}", checked.headline);
+    drop(u);
+    let u = updates(9, &dir, Here::default());
+    u.load_held();
+    let v = view::compose(&u);
+    assert_eq!((v.sequence, v.checked_unix), (Some(100), None));
+    assert_eq!(v.headline, newest);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn a_mixed_pair_is_fetched_again_and_never_refused() {
     let server = Server::default();
