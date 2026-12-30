@@ -145,6 +145,7 @@ pub struct Loras {
     /// `loras/` in the data folder, or None without one.
     dir: Option<PathBuf>,
     list: Mutex<Vec<Saved>>,
+    incomplete: bool,
     /// Free space to keep on the data folder's disk, from the config's
     /// `disk_reserve_gb`.
     reserve: AtomicU64,
@@ -247,10 +248,18 @@ impl Loras {
     pub fn load(data_dir: Option<PathBuf>) -> Loras {
         let dir = data_dir.map(|d| d.join(DIR));
         let mut list = Vec::new();
+        let mut incomplete = false;
         if let Some(dir) = &dir {
-            list = read_list(dir);
-            list.retain(|s: &Saved| dir.join(file_name(&s.id)).is_file());
-            if let Ok(entries) = std::fs::read_dir(dir) {
+            (list, incomplete) = read_list(dir);
+            list.retain(|s: &Saved| match dir.join(file_name(&s.id)).metadata() {
+                Ok(meta) => meta.is_file(),
+                Err(e) => {
+                    incomplete |= e.kind() != std::io::ErrorKind::NotFound;
+                    false
+                }
+            });
+            // An incomplete list cannot identify strays or safely replace the original.
+            if let Some(entries) = (!incomplete).then(|| std::fs::read_dir(dir).ok()).flatten() {
                 for e in entries.flatten() {
                     let name = e.file_name().to_string_lossy().to_string();
                     let kept = name == LIST || list.iter().any(|s| file_name(&s.id) == name);
@@ -263,7 +272,7 @@ impl Loras {
                 }
             }
         }
-        Loras { dir, list: Mutex::new(list), reserve: AtomicU64::new(0) }
+        Loras { dir, list: Mutex::new(list), incomplete, reserve: AtomicU64::new(0) }
     }
 
     /// The free space an upload must leave on the disk, in bytes.
@@ -276,6 +285,9 @@ impl Loras {
     }
 
     fn dir(&self) -> Result<&Path, LoraError> {
+        if self.incomplete {
+            return Err(LoraError::Disk("cannot change LoRAs; check loras.json and the files, then restart".into()));
+        }
         self.dir.as_deref().ok_or(LoraError::NoDataFolder)
     }
 
@@ -388,19 +400,23 @@ impl Loras {
     }
 }
 
-fn read_list(dir: &Path) -> Vec<Saved> {
+fn read_list(dir: &Path) -> (Vec<Saved>, bool) {
     let path = dir.join(LIST);
     let saved: Vec<Saved> = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            log::error!("{} is not a list of LoRAs ({e}); keeping none", path.display());
-            Vec::new()
-        }),
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(list) => list,
+            Err(e) => {
+                log::error!("{} is not a list of LoRAs ({e}); leaving files alone", path.display());
+                return (Vec::new(), true);
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
-            log::error!("cannot read {}: {e}; keeping no LoRA", path.display());
-            Vec::new()
+            log::error!("cannot read {}: {e}; leaving files alone", path.display());
+            return (Vec::new(), true);
         }
     };
+    let count = saved.len();
     let mut out: Vec<Saved> = Vec::new();
     for s in saved {
         // The ID names a file, so it holds nothing but hex.
@@ -411,7 +427,8 @@ fn read_list(dir: &Path) -> Vec<Saved> {
         }
         out.push(s);
     }
-    out
+    let incomplete = out.len() != count;
+    (out, incomplete)
 }
 
 fn view(s: &Saved) -> LoraView {
@@ -888,6 +905,55 @@ mod tests {
         assert!(check_name("a\nb").is_err());
         assert!(check_family("sdxl").is_ok());
         assert!(check_family("SDXL").is_err());
+    }
+
+    fn restart_with_list(case: &str) {
+        let data = temp(case);
+        let dir = data.join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let loras = Loras::load(Some(data.clone()));
+        let id = "b".repeat(64);
+        let tmp = dir.join(".upload.part");
+        std::fs::write(&tmp, b"bytes").unwrap();
+        loras.add(&tmp, &id, "One".into(), None, false, 5).unwrap();
+        let path = dir.join(LIST);
+        let original = std::fs::read(&path).unwrap();
+        match case {
+            "broken" => std::fs::write(&path, b"[").unwrap(),
+            "unreadable" => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            "valid" => (),
+            _ => unreachable!(),
+        }
+        let again = Loras::load(Some(data.clone()));
+        assert!(dir.join(file_name(&id)).is_file(), "lost the saved LoRA");
+        if case != "valid" {
+            std::fs::write(&tmp, b"more").unwrap();
+            assert!(again.add(&tmp, &"c".repeat(64), "Two".into(), None, false, 4).is_err());
+            if path.is_dir() {
+                std::fs::remove_dir(&path).unwrap();
+            }
+            std::fs::write(&path, original).unwrap();
+        }
+        assert_eq!(Loras::load(Some(data.clone())).views()[0].id, id);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn restart_keeps_files_with_valid_list() {
+        restart_with_list("valid");
+    }
+
+    #[test]
+    fn restart_keeps_files_with_broken_list() {
+        restart_with_list("broken");
+    }
+
+    #[test]
+    fn restart_keeps_files_with_unreadable_list() {
+        restart_with_list("unreadable");
     }
 
     #[test]
