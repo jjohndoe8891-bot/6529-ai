@@ -286,6 +286,25 @@ test("Stop while the page waits for a yes runs nothing", async () => {
   assert.equal((f.first.runs || [])[0].state, "stopped");
 });
 
+for (const [when, peek] of /** @type {const} */ ([["ends", async () => ({ exists: true, text: "x", bytes: 1, path: "b.txt" })], ["is cut off", async () => { throw new Error("Stopped."); }]])) {
+  test(`Stop while the page looks at the file asks nothing, when the look ${when}`, async () => {
+    const f = fakeLoop([[{ name: "delete_file", args: { path: "b.txt" } }, { name: "delete_file", args: { path: "c.txt" } }], "never"]);
+    f.io.ctx = FOLDER;
+    let asked = 0;
+    f.io.ask = async () => { asked++; return "allow"; };
+    const real = f.io.call;
+    f.io.call = async (path, body) => {
+      if (!path.endsWith("/peek")) return real(path, body);
+      f.stop();
+      return peek();
+    };
+    assert.equal(await toolLoop(f.first, f.io), "stopped");
+    assert.equal(f.calls.length, 0, "nothing is deleted");
+    assert.deepEqual((f.first.runs || []).map((r) => [r.state, r.forModel]), [["stopped", stoppedText("delete_file")], ["stopped", stoppedText("delete_file")]]);
+    assert.equal(asked, 0, "no Allow and Refuse after Stop");
+  });
+}
+
 // --- Run code -------------------------------------------------------------------
 
 test("every run asks first, and shows the code and where its session can reach", async () => {

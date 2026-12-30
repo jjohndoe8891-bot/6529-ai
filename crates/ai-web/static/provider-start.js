@@ -88,7 +88,9 @@ function startItem(m, first, budget, ctx, all) {
   // A served model whose download failed says so, with the reason.
   const here = fetchFailed ? { tone: /** @type {const} */ ("bad"), word: tr("Download failed"), words: m.fetch && m.fetch.detail ? sentence(m.fetch.detail) : null } : registryHere(m);
   const held = m.served && !!m.notStarted;
-  const busy = !ready && m.served && !fetchFailed && !held;
+  // A failed engine doesn't start again by itself.
+  const failed = fetchFailed || (m.served && m.engineState === "failed");
+  const busy = !ready && m.served && !failed && !held;
   /** @type {HTMLButtonElement | null} */
   let action = null;
   /** @type {HTMLButtonElement | null} */
@@ -99,7 +101,7 @@ function startItem(m, first, budget, ctx, all) {
     action = btn(tr("Start anyway"), "btn-sm btn-ghost", null, "arrow");
     const b = action;
     b.addEventListener("click", () => pressed(b, () => serveAsking(m.name, said, ctx.reload)));
-  } else if (fetchFailed) {
+  } else if (failed) {
     action = btn(tr("Try again"), "btn-sm btn-ghost", null, "down");
     const b = action;
     b.addEventListener("click", () => pressed(b, async () => {
@@ -122,7 +124,7 @@ function startItem(m, first, budget, ctx, all) {
     const b = action;
     b.addEventListener("click", () => pressed(b, () => serveAsking(m.name, said, ctx.reload)));
   }
-  if (m.served && (fetchFailed || held)) {
+  if (m.served && (failed || held)) {
     stop = btn(tr("Stop serving"), "btn-sm btn-quiet", null);
     const s = stop;
     s.addEventListener("click", () => pressed(s, async () => {
@@ -343,8 +345,8 @@ export const startSection = {
     if (inPage) cards.push(net ? networkCard(net, ctx) : card(tr("The 6529 AI network"), errorRow(network)));
     if (inPage && account) cards.push(accountCard(account, !!(choice && choice.serve)));
     box.replaceChildren(...cards);
-    const busy = shown.some((m) => (m.served && !m.notStarted && m.engineState !== "ready" && !(m.fetch && m.fetch.state === "failed")) || (m.fetch && m.fetch.state === "fetching"));
-    if (busy) followWhileBusy(box, ctx.reload, BUSY_POLL_MS);
+    const busy = shown.some((m) => (m.served && !m.notStarted && m.engineState !== "ready" && m.engineState !== "failed" && !(m.fetch && m.fetch.state === "failed")) || (m.fetch && m.fetch.state === "fetching"));
+    if (busy) followWhileBusy(box, () => ctx.follow ? ctx.follow(BUSY_POLL_MS) : ctx.reload(), BUSY_POLL_MS);
     return answerBlock({ eyebrow: tr("Provider"), tag: tr("Start"), headline: a.headline, lede: a.lede, action });
   },
 };

@@ -204,9 +204,13 @@ function chainWords(v) {
  */
 function makeCard(v, ctx) {
   if (!draft.making) {
-    const open = btn(tr("Make a champion"), "btn-sm btn-primary", () => { draft.making = true; draft.form = {}; ctx.reload(); });
+    // Creation and charter editing share one draft, even while a reload is pending.
+    const open = btn(tr("Make a champion"), "btn-sm btn-primary", () => {
+      if (draft.editing) return;
+      draft.making = true; draft.form = {}; ctx.reload();
+    });
     const full = v.champions.length >= v.limits.champions;
-    if (full) open.disabled = true;
+    open.disabled = full || !!draft.editing;
     return card(tr("A new champion"),
       el("p", { className: "small", textContent: tr("A champion is an AI agent with its own wallet. It wakes on a schedule, reads the sources you name, keeps what it learns on IPFS, and acts within your caps.") }),
       el("div", { className: "btns mt12" }, open),
@@ -354,7 +358,12 @@ function charterRows(c, ctx) {
     el("pre", { className: "small mono mt8", textContent: c.charterText }),
   ];
   if (draft.editing !== c.address) {
-    rows.push(el("div", { className: "btns mt12" }, btn(tr("Change it"), "btn-sm btn-quiet", () => { draft.editing = c.address; draft.form = formOf(c); ctx.reload(); })));
+    const change = btn(tr("Change it"), "btn-sm btn-quiet", () => {
+      if (draft.making || draft.editing) return;
+      draft.editing = c.address; draft.form = formOf(c); ctx.reload();
+    });
+    change.disabled = draft.making || !!draft.editing;
+    rows.push(el("div", { className: "btns mt12" }, change));
     return rows;
   }
   const save = btn(tr("Save the charter"), "btn-sm btn-primary", null);

@@ -85,6 +85,8 @@ function browser(endsByItself) {
   const asked = [];
   /** @type {string[]} */
   const played = [];
+  /** @type {any[]} */
+  const players = [];
   let n = 0;
   URL.createObjectURL = () => {
     const u = `blob:piece-${n++}`;
@@ -98,7 +100,7 @@ function browser(endsByItself) {
   });
   /** @type {any} */ (globalThis).Audio = class extends EventTarget {
     /** @param {string} src */
-    constructor(src) { super(); this.src = src; }
+    constructor(src) { super(); this.src = src; players.push(this); }
     play() {
       played.push(this.src);
       if (endsByItself) setTimeout(() => this.dispatchEvent(new Event("ended")), 0);
@@ -106,7 +108,7 @@ function browser(endsByItself) {
     }
     pause() { this.dispatchEvent(new Event("pause")); }
   };
-  return { made, revoked, asked, played };
+  return { made, revoked, asked, played, players };
 }
 
 const THREE = ["One " + "a ".repeat(100) + "end.", "Two " + "b ".repeat(100) + "end.", "Three " + "c ".repeat(100) + "end."].join(" ");
@@ -136,6 +138,58 @@ test("Stop ends the reading, and the piece already fetched is let go too", async
   assert.equal(b.played.length, 1, "nothing plays after Stop");
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(b.made.size >= 2, "the next piece was asked for while the first played");
+  assert.deepEqual([...b.made].filter((u) => !b.revoked.has(u)), []);
+});
+
+/** Lets what waits run. */
+const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0)); };
+
+test("a piece that ends goes on to the next one", async () => {
+  state.models = [{ id: "chatterbox-turbo", kind: "voice", vision: false, network: false, upstream: "" }];
+  const b = browser(false);
+  const done = readAloud("reply-ends", THREE, () => {});
+  await settle();
+  assert.deepEqual(b.played, ["blob:piece-0"]);
+  // A browser says pause, then ended, when audio runs out.
+  b.players[0].dispatchEvent(new Event("pause"));
+  b.players[0].dispatchEvent(new Event("ended"));
+  await settle();
+  assert.deepEqual(b.played, ["blob:piece-0", "blob:piece-1"]);
+  stopReading();
+  await done;
+});
+
+test("a pause from outside the page holds the reading at its piece, which can play on", async () => {
+  state.models = [{ id: "chatterbox-turbo", kind: "voice", vision: false, network: false, upstream: "" }];
+  const b = browser(false);
+  const done = readAloud("reply-paused", THREE, () => {});
+  await settle();
+  // A headset's key, or headphones unplugged: the page didn't ask for it.
+  b.players[0].pause();
+  await settle();
+  assert.deepEqual(b.played, ["blob:piece-0"], "the next piece waits");
+  assert.ok(isReading("reply-paused"), "its button still says Stop reading");
+  assert.ok(!b.revoked.has("blob:piece-0"), "the paused piece keeps its audio");
+  b.players[0].play();
+  b.players[0].dispatchEvent(new Event("ended"));
+  await settle();
+  assert.deepEqual(b.played, ["blob:piece-0", "blob:piece-0", "blob:piece-1"]);
+  stopReading();
+  await done;
+});
+
+test("Stop ends a reading that was paused from outside the page", async () => {
+  state.models = [{ id: "chatterbox-turbo", kind: "voice", vision: false, network: false, upstream: "" }];
+  const b = browser(false);
+  const done = readAloud("reply-paused-stop", THREE, () => {});
+  await settle();
+  b.players[0].pause();
+  await settle();
+  stopReading();
+  await done;
+  await settle();
+  assert.ok(!isReading("reply-paused-stop"));
+  assert.deepEqual(b.played, ["blob:piece-0"]);
   assert.deepEqual([...b.made].filter((u) => !b.revoked.has(u)), []);
 });
 

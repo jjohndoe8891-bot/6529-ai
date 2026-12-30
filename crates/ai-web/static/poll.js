@@ -29,7 +29,14 @@ const BROWSER = {
 export function followWhileBusy(box, reload, ms, env = BROWSER) {
   env.later(() => {
     if (!box.isConnected) return;
-    if (env.hidden() || box.querySelector("[role=alertdialog]")) followWhileBusy(box, reload, ms, env);
+    if (env.hidden() || followHeld(box)) followWhileBusy(box, reload, ms, env);
     else reload();
   }, ms);
+}
+
+/** Keep model replies visible until retry or Read again.
+ * @param {{ querySelector: (selector: string) => unknown }} box
+ */
+export function followHeld(box) {
+  return !!(box.querySelector("[role=alertdialog]") || box.querySelector('.keyitem [aria-busy="true"], .keyitem [role=alert]'));
 }

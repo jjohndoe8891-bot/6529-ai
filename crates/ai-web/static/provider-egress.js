@@ -328,18 +328,25 @@ function routeForm(proxy, changed) {
  * with this one.
  * @param {string} proxy
  * @param {HTMLElement} picks
+ * @param {((routes: Route[] | null) => void)[]} listeners Session route controls.
  */
-async function routesCard(proxy, picks) {
+async function routesCard(proxy, picks, listeners) {
   const list = el("div", {});
+  let revision = 0;
   const changed = async () => {
+    const mine = ++revision;
     try {
       /** @type {RouteList} */
       const reply = await callJson(ROUTES);
+      if (mine !== revision) return;
+      for (const update of listeners) update(reply.data);
       list.replaceChildren(reply.data.length
         ? el("div", { className: "keylist" }, ...reply.data.map((r) => routeItem(r, proxy, changed)))
         : el("p", { className: "cap mt8", textContent: tr("No routes yet.") }));
       drawPicks(picks, reply.data);
     } catch (err) {
+      if (mine !== revision) return;
+      for (const update of listeners) update(null);
       list.replaceChildren(errorRow(err));
       drawPicks(picks, null);
     }
@@ -356,19 +363,38 @@ async function routesCard(proxy, picks) {
  * One session on this computer: the hosts it reaches, which the form
  * changes at once, its credential routes, TLS recording, and its log.
  * @param {SessionView} s
- * @param {Route[]} routes Every route there is, to give or take.
+ * @param {((routes: Route[] | null) => void)[]} listeners
  */
-function sessionAccess(s, routes) {
+function sessionAccess(s, listeners) {
   const said = el("div", { className: "kwt", "aria-live": "polite" });
   const allow = el("textarea", { id: `access-allow-${s.id}`, className: "input", rows: 2, spellcheck: false, placeholder: "example.com, *.example.org",
-    value: (s.policy.allow || []).join(", ") });
-  const picks = routes.map((r) => el("label", { className: "ai-check", htmlFor: `access-route-${s.id}-${r.name}` },
-    el("input", { id: `access-route-${s.id}-${r.name}`, type: "checkbox", value: r.name, checked: s.routes.includes(r.name) }),
-    el("span", { className: "mono", textContent: r.name })));
+    // A network session may have no allowlist. Match accessText, without
+    // turning on every host for a session that started without a proxy.
+    value: s.policy.allow === null ? (s.egressRecorded ? "*" : "") : s.policy.allow.join(", ") });
+  const picks = el("div", {});
+  const summary = el("span", { textContent: s.routes.join(", ") || tr("None") });
+  let first = true;
+  listeners.push((routes) => {
+    if (!routes) {
+      picks.replaceChildren();
+      summary.textContent = "?";
+      first = true;
+      return;
+    }
+    const checked = first ? s.routes : [...picks.querySelectorAll("input:checked")].map((i) => i.getAttribute("value"));
+    first = false;
+    s.routes = s.routes.filter((name) => routes.some((r) => r.name === name));
+    summary.textContent = s.routes.join(", ") || tr("None");
+    picks.hidden = !routes.length;
+    picks.replaceChildren(el("p", { className: "label", textContent: tr("Credential routes it may call") }),
+      ...routes.map((r) => el("label", { className: "ai-check", htmlFor: `access-route-${s.id}-${r.name}` },
+        el("input", { id: `access-route-${s.id}-${r.name}`, type: "checkbox", value: r.name, checked: checked.includes(r.name) }),
+        el("span", { className: "mono", textContent: r.name }))));
+  });
   const save = el("button", { type: "submit", className: "btn btn-sm btn-primary" }, icon("check", ""), el("span", { textContent: tr("Save") }));
   const form = el("form", { className: "ai-form mt12" },
     field(tr("Hosts it may reach"), allow, tr("Empty: it reaches no host. Separate hosts with commas; *.example.com covers the names under it, * every host the provider's rules allow. A change applies to its next connection.")),
-    ...(picks.length ? [el("p", { className: "label", textContent: tr("Credential routes it may call") }), ...picks] : []),
+    picks,
     el("div", { className: "btns" }, save));
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -376,7 +402,7 @@ function sessionAccess(s, routes) {
       let body;
       try {
         const given = [...form.querySelectorAll("input[type=checkbox]:checked")].map((i) => /** @type {HTMLInputElement} */ (i).value);
-        body = internetBody(allow.value, routes.length ? given : null);
+        body = internetBody(allow.value, picks.querySelector("input") ? given : null);
       } catch (err) {
         said.replaceChildren(errorRow(err));
         return;
@@ -384,6 +410,8 @@ function sessionAccess(s, routes) {
       try {
         /** @type {SessionView} */
         const now = await callJson(`/ai/v1/vm/sessions/${encodeURIComponent(s.id)}/internet`, "POST", body);
+        s.routes = now.routes;
+        summary.textContent = s.routes.join(", ") || tr("None");
         reaches.textContent = accessText(now.policy, now.egressRecorded);
         flash(`${s.id}: ${accessText(now.policy, now.egressRecorded)}.`);
         said.replaceChildren();
@@ -403,7 +431,7 @@ function sessionAccess(s, routes) {
     el("div", { className: "kdays" }, facts([
       [tr("Reaches"), reaches],
       [tr("TLS recording"), `${s.policy.record_tls ? tr("On") : tr("Off")}. ${tlsText(s.policy.record_tls)}`],
-      [tr("Credential routes"), s.routes.length ? s.routes.join(", ") : tr("None")],
+      [tr("Credential routes"), summary],
     ])),
     form,
     said);
@@ -412,16 +440,17 @@ function sessionAccess(s, routes) {
 /**
  * The sessions on this computer and their internet access.
  * @param {SectionContext} ctx
+ * @param {((routes: Route[] | null) => void)[]} listeners
  */
-async function sessionsCard(ctx) {
+async function sessionsCard(ctx, listeners) {
   if (!ctx.offers.host) return null;
   try {
-    /** @type {[SessionList, RouteList]} */
-    const [list, routes] = await Promise.all([callJson("/ai/v1/vm/sessions"), callJson(ROUTES)]);
+    /** @type {SessionList} */
+    const list = await callJson("/ai/v1/vm/sessions");
     return card(tr("Sessions on this computer"),
       el("p", { className: "small", textContent: tr("A session reaches no host until its list names one. The proxy refuses every other connection and records it in the session's log.") }),
       list.data.length
-        ? el("div", { className: "keylist" }, ...list.data.map((s) => sessionAccess(s, routes.data)))
+        ? el("div", { className: "keylist" }, ...list.data.map((s) => sessionAccess(s, listeners)))
         : el("p", { className: "cap mt8", textContent: tr("No session runs here now. Make one under Sessions.") }));
   } catch (err) {
     return card(tr("Sessions on this computer"), errorRow(err));
@@ -466,7 +495,10 @@ export const egressSection = {
     }
     const where = el("p", { className: "small", textContent: tr`The egress proxy listens on ${ia.listen}.` });
     const picks = el("div", { className: "ai-field" });
-    const [sessions, routes] = await Promise.all([sessionsCard(ctx), routesCard(ia.listen, picks)]);
+    /** @type {((routes: Route[] | null) => void)[]} */
+    const listeners = [];
+    const sessions = await sessionsCard(ctx, listeners);
+    const routes = await routesCard(ia.listen, picks, listeners);
     box.replaceChildren(where, ...(notHere ? [notHere] : []), ...(sessions ? [sessions] : []), ...issueForm(picks), ...(routes ? [routes] : []), lookUp());
   },
 };

@@ -46,11 +46,14 @@ export async function serveAsking(name, said, done) {
       return;
     }
     ask(SERVE_ANYWAY.question(name), SERVE_ANYWAY.words, SERVE_ANYWAY.keep, SERVE_ANYWAY.go, async () => {
+      said.setAttribute("aria-busy", "true");
       try {
         await callJson(`${path(name)}/serve`, "POST", { on: true, force: true });
         done();
       } catch (e) {
         said.replaceChildren(errorRow(e));
+      } finally {
+        said.removeAttribute("aria-busy");
       }
     }, said);
   }
@@ -171,6 +174,6 @@ export const registrySection = {
     ));
     const busy = (/** @type {RegistryModelReply} */ m) => (m.fetch && m.fetch.state === "fetching")
       || (m.served && !m.notStarted && m.engineState !== "ready" && m.engineState !== "failed");
-    if (list.data.some(busy)) followWhileBusy(box, ctx.reload, FETCH_POLL_MS);
+    if (list.data.some(busy)) followWhileBusy(box, () => ctx.follow ? ctx.follow(FETCH_POLL_MS) : ctx.reload(), FETCH_POLL_MS);
   },
 };

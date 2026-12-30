@@ -107,15 +107,16 @@ function commandBox(s) {
   const out = el("div", { "aria-live": "polite" });
   const shown = () => out.replaceChildren(...(history.get(s.id) || []).map(resultView));
   shown();
-  const form = el("form", { className: "ai-form mt12" },
+  const form = el("form", { className: "ai-form mt12", dataset: { sessionDraft: id } },
     field(tr("Run a command"), input, tr("Runs with sh -c in /workspace, as the session's user, for up to 10 minutes. Its output shows when it ends.")),
     el("div", { className: "btns" }, run), out);
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     pressed(run, async () => {
+      const submitted = input.value;
       let body;
       try {
-        body = commandBody(input.value);
+        body = commandBody(submitted);
       } catch (err) {
         out.prepend(errorRow(err));
         return;
@@ -124,9 +125,9 @@ function commandBox(s) {
         /** @type {{ code: number | null, stdout: string, stderr: string }} */
         const r = await callJson(`${path(s.id)}/exec`, "POST", body);
         const list = history.get(s.id) || [];
-        list.push({ line: input.value.trim(), code: r.code, stdout: r.stdout, stderr: r.stderr });
+        list.push({ line: submitted.trim(), code: r.code, stdout: r.stdout, stderr: r.stderr });
         history.set(s.id, list.slice(-HISTORY));
-        input.value = "";
+        if (input.value === submitted) input.value = "";
         shown();
       } catch (err) {
         out.append(errorRow(err));
@@ -435,6 +436,7 @@ function makeForm(images, ctx) {
       try {
         /** @type {SessionView} */
         const made = await callJson("/ai/v1/vm/sessions", "POST", body);
+        delete form.dataset.sessionDraft;
         flash(tr`Session ${made.id} runs. Run a command in it below.`);
         ctx.reload();
       } catch (err) {
@@ -442,6 +444,8 @@ function makeForm(images, ctx) {
       }
     });
   });
+  // Reuse the live form on list updates only if its choices still match.
+  form.dataset.sessionDraft = JSON.stringify([images, running, gpuReply, internetOn]);
   return card(tr("Make a session"), images.length ? form : noImages(ctx.offers.machine.os));
 }
 

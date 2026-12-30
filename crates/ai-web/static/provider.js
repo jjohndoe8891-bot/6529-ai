@@ -11,6 +11,7 @@ import { tr } from "./language.js";
 import { callJson, isAbort } from "./api.js";
 import { offerMeaning, pageSections, parseTerritory, territoryWords } from "./first-run.js";
 import { formatBytes, formatClock, formatDuration, formatUtc, guardText, machineFacts, offerName, offerNoun, offerOffWarning, offerPath, offerState, offersAnswer, offerSwitchBody, sentence } from "./format.js";
+import { followHeld, followWhileBusy } from "./poll.js";
 import { $, btn, el, events, onView, readStored, shownView, state, writeStored } from "./page.js";
 import { championsSection } from "./provider-champions.js";
 import { egressSection } from "./provider-egress.js";
@@ -38,7 +39,7 @@ import { answerBlock, card, errorRow, facts, howBox, mark, nothingToDo, pressed,
  * when there is one, draws it again every POLL_MS while it is open, and
  * `busy`, when it says a change is being made in the section, holds the
  * poll back so nothing typed is lost.
- * @typedef {{ offers: OffersReply, reload: () => void }} SectionContext
+ * @typedef {{ offers: OffersReply, reload: () => void, follow?: (ms: number) => void }} SectionContext
  * @typedef {{ id: string, label: string, load: (box: HTMLElement, ctx: SectionContext) => Promise<HTMLElement | void>, poll?: boolean, busy?: () => boolean }} Section
  */
 
@@ -50,7 +51,12 @@ const POLL_MS = 10000;
 const CHANGING_POLL_MS = 3000;
 
 /** @type {Section} */
-const machineSection = { id: "machine", label: tr("Machine"), load: loadMachine, poll: true };
+const machineSection = { id: "machine", label: tr("Machine"), load: loadMachine, poll: true,
+  busy: () => {
+    const input = document.querySelector("#territory-input");
+    return input instanceof HTMLInputElement && (input === document.activeElement || input.value !== input.defaultValue);
+  },
+};
 const SECTIONS = [startSection, machineSection, registrySection, networkSection, remoteSection, championsSection, sessionsSection, ipfsSection, egressSection];
 
 let sectionId = readStored(STORE_SECTION, "start");
@@ -339,7 +345,7 @@ function guardRow(offers) {
 function territoryRow(offers) {
   if (!offers.territory) return null;
   const codes = offers.territory;
-  const input = el("input", { id: "territory-input", type: "text", autocomplete: "off", spellcheck: false, placeholder: tr("such as DE"), value: codes.join(", ") });
+  const input = el("input", { id: "territory-input", type: "text", autocomplete: "off", spellcheck: false, placeholder: tr("such as DE"), defaultValue: codes.join(", ") });
   const said = el("div", { "aria-live": "polite" });
   const save = btn(tr("Save"), "btn-sm btn-ghost", null);
   save.addEventListener("click", () => pressed(save, async () => {
@@ -413,17 +419,25 @@ let lastOffers = null;
  * Draws the page: the answer from the offers, then the open section.
  * Keeps each How? open that was open.
  * @param {boolean} [again] A redraw of the open section only, for the poll.
+ * @param {number} [followMs] Automatic model refresh, not an explicit reload.
+ * @param {boolean} [action] A section action refreshed the list.
  */
-async function draw(again = false) {
+async function draw(again = false, followMs = 0, action = false) {
   const root = $("#provider-root", HTMLElement);
   const mine = ++drawing;
+  const defer = () => {
+    if (!followMs || !followHeld(root)) return false;
+    const current = root.querySelector(".setmain");
+    if (current) followWhileBusy(current, () => draw(false, followMs), followMs);
+    return true;
+  };
   // A poll reads the offers again only while one starts or stops.
   if (!again || !lastOffers || changing(lastOffers)) {
     if (!root.firstChild) root.append(el("p", { className: "loading", textContent: tr("Reading this provider's state...") }));
     try {
       lastOffers = await callJson("/ai/v1/offers");
     } catch (err) {
-      if (mine !== drawing || isAbort(err)) return;
+      if (mine !== drawing || isAbort(err) || defer()) return;
       root.replaceChildren(signInGate(err, tr("Provider")) || el("div", {}, answerBlock({ eyebrow: tr("Provider"), headline: tr("The provider's state didn't load.") }), errorRow(err)));
       return;
     }
@@ -445,7 +459,8 @@ async function draw(again = false) {
     });
     return link;
   }));
-  const ctx = { offers, reload: () => { draw(); } };
+  /** @type {SectionContext} */
+  const ctx = { offers, reload: () => { draw(false, 0, true); }, follow: (ms) => { draw(false, ms); } };
   /** @type {HTMLElement | void} */
   let answer = undefined;
   try {
@@ -455,7 +470,21 @@ async function draw(again = false) {
     body.replaceChildren(signInGate(err, section.label) || card(section.label, errorRow(err)));
   }
   body.append(el("div", { className: "btns mt20" }, btn(tr("Read again"), "btn-sm btn-ghost", () => draw())));
-  if (mine !== drawing) return;
+  if (mine !== drawing || defer()) return;
+  // An edit may have begun while status was being read.
+  if (again && section === machineSection && section.busy?.()) {
+    schedulePoll(section, changing(offers));
+    return;
+  }
+  if (action && section === sessionsSection) {
+    // Move only after the stale-draw check. Pending commands still own their output.
+    const old = new Map([...root.querySelectorAll("form[data-session-draft]")]
+      .map((form) => [form.getAttribute("data-session-draft"), form]));
+    for (const form of body.querySelectorAll("form[data-session-draft]")) {
+      const live = old.get(form.getAttribute("data-session-draft"));
+      if (live) form.replaceWith(live);
+    }
+  }
   const open = new Set([...root.querySelectorAll("details[open] > summary")].map(howKey));
   root.replaceChildren(answer || providerAnswer(offers), el("div", { className: "set" }, nav, body));
   reopen(root, open);
@@ -479,7 +508,7 @@ function reopen(root, open) {
  */
 function howKey(summary) {
   const row = summary.closest(".setrow");
-  const title = row ? row.querySelector("b") : null;
+  const title = row ? row.querySelector("b") : summary.closest(".keyitem")?.querySelector(".kname .mono");
   return `${title ? title.textContent : ""}|${summary.textContent}`;
 }
 

@@ -243,7 +243,7 @@ fn release_view(s: &Snapshot) -> UpdateView {
         if stale {
             v.headline = words::couldnt_check(words::LIST_OUT_OF_DATE);
         } else {
-            v.headline = words::up_to_date(s.checked.unwrap_or_else(|| feed.published_unix()), s.now);
+            v.headline = s.checked.map_or_else(|| words::NEWEST.into(), |at| words::up_to_date(at, s.now));
             v.label = Some(Label::UpToDate.text().into());
         }
     } else {
@@ -318,6 +318,12 @@ fn path_of(s: &Snapshot, feed: &Feed, a: &Assessment) -> Path {
     Path::Auto
 }
 
+/// When the automatic download of `r` can start: at the time kept for it,
+/// or now once that has passed, and never in the vote window.
+fn starts_at(s: &Snapshot, r: &AutoRecord) -> u64 {
+    ai_releases::records::after_vote_window(r.download_at.max(r.retry_at).max(s.now))
+}
+
 /// The lines while automatic updates bring release `l`.
 fn auto_lines(s: &Snapshot, a: &Assessment, l: &str, v: &mut UpdateView) {
     let status = s.status.as_ref();
@@ -376,7 +382,7 @@ fn auto_lines(s: &Snapshot, a: &Assessment, l: &str, v: &mut UpdateView) {
         v.details.push(format!("The download failed: {}. {then}", why.trim_end_matches('.')));
         v.buttons.push("Try again".into());
     } else if let Some(r) = s.auto_rec.as_ref().filter(|r| r.version == l) {
-        v.headline = words::waiting(l, r.download_at.max(r.retry_at), s.now);
+        v.headline = words::waiting(l, starts_at(s, r), s.now);
         v.label = Some(Label::UpdateAvailable.text().into());
         v.buttons.push("Update now".into());
     } else {
@@ -384,9 +390,20 @@ fn auto_lines(s: &Snapshot, a: &Assessment, l: &str, v: &mut UpdateView) {
         v.label = Some(Label::UpdateAvailable.text().into());
         v.buttons.push("Update now".into());
     }
-    if a.is_urgent() && a.unsafe_reason.is_none() {
+    if a.unsafe_reason.is_some() {
+        return;
+    }
+    if a.is_urgent() {
         // Automatic updates install it: a quiet note, no red.
         v.details.insert(0, words::urgent(l, v.reason.as_deref(), a.deadline_unix));
+    } else if let Some(d) = a.deadline_unix {
+        v.details.insert(0, format!("Install it before {}.", ai_releases::time::date_time(d)));
+    }
+    // Once the deadline has passed it is red all the same. A step you must
+    // take has its own banner.
+    if a.deadline_unix.is_some_and(|d| s.now >= d) && v.banner.is_none() {
+        v.tone = "red".into();
+        v.banner = Some(format!("{} {}", v.headline, v.details[0]));
     }
 }
 
@@ -424,8 +441,7 @@ fn auto_view(s: &Snapshot, a: &Assessment, path: &Path) -> AutoView {
                 _ if s.now_asked => "DOWNLOADING".into(),
                 _ if s.ready_version.as_deref() == Some(l) => "READY".into(),
                 _ => {
-                    out.download_at =
-                        s.auto_rec.as_ref().filter(|r| r.version == l).map(|r| r.download_at.max(r.retry_at));
+                    out.download_at = s.auto_rec.as_ref().filter(|r| r.version == l).map(|r| starts_at(s, r));
                     "WAITING".into()
                 }
             },
@@ -553,6 +569,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_list_kept_from_before_a_restart_names_no_check_until_one_succeeds() {
+        let mut s = snap();
+        s.checked = None;
+        let v = render(&s);
+        assert_eq!((v.label.as_deref(), v.checked_unix), (Some("Up to date"), None));
+        // The list was signed at 12:00 UTC; nothing was checked then.
+        assert_eq!(v.headline, "You're on the newest release.");
+        // Offline, the check that failed since the start has its own line.
+        s.error = Some("HTTP 503".into());
+        let v = render(&s);
+        assert_eq!(v.headline, "You're on the newest release.");
+        assert_eq!(v.details, ["Couldn't check for updates. HTTP 503. 6529 AI keeps working."]);
+        // The next check that succeeds is named.
+        s.checked = Some(s.now - 60);
+        assert_eq!(render(&s).headline, "You're on the newest release. Checked 13:59 UTC.");
+    }
+
+    #[test]
     fn u6_u7_u8_u9_while_automatic_updates_bring_it() {
         let mut s = snap();
         newer(&mut s);
@@ -595,6 +629,53 @@ pub(crate) mod tests {
         assert_eq!((v.headline.as_str(), v.auto.unwrap().state.as_str()), ("Installing 0.1.0-rc.4.", "INSTALLING"));
         s.status.as_mut().unwrap().phase = "watching".into();
         assert!(render(&s).headline.starts_with("Checking that 0.1.0-rc.4 runs properly."));
+    }
+
+    /// What the view says of a release that waits: the time in its headline,
+    /// and the time beside it for programs. Times are of November 2026.
+    fn waits_until(now: &str, download_at: &str, retry_at: Option<&str>) -> (String, String) {
+        let on = |t: &str| ai_releases::time::parse_utc(&format!("2026-11-{t}:00Z")).unwrap();
+        let mut s = snap();
+        newer(&mut s);
+        s.now = on(now);
+        s.auto_rec = Some(AutoRecord {
+            version: "0.1.0-rc.4".into(),
+            download_at: on(download_at),
+            retry_at: retry_at.map_or(0, on),
+            ..Default::default()
+        });
+        let v = render(&s);
+        let time = v.headline.trim_start_matches("6529 AI downloads 0.1.0-rc.4 by itself at about ");
+        (time.to_string(), ai_releases::time::format_utc(v.auto.unwrap().download_at.unwrap()))
+    }
+
+    fn time(says: &str, starts: &str) -> (String, String) {
+        (says.into(), starts.into())
+    }
+
+    #[test]
+    fn a_download_still_to_come_names_the_time_kept_for_it() {
+        assert_eq!(waits_until("17T14:00", "17T17:00", None), time("17:00 UTC.", "2026-11-17T17:00:00Z"));
+        let again = waits_until("17T14:00", "17T13:00", Some("17T15:30"));
+        assert_eq!(again, time("15:30 UTC.", "2026-11-17T15:30:00Z"));
+    }
+
+    #[test]
+    fn a_download_held_by_the_vote_window_names_the_windows_end() {
+        let end = "2026-11-18T01:30:00Z";
+        assert_eq!(waits_until("17T23:30", "17T22:50", None), time("18 Nov 01:30 UTC.", end));
+        assert_eq!(waits_until("18T00:30", "17T22:50", None), time("01:30 UTC.", end));
+    }
+
+    #[test]
+    fn a_download_tried_again_in_the_vote_window_names_the_windows_end() {
+        let again = waits_until("17T22:00", "17T14:00", Some("17T23:40"));
+        assert_eq!(again, time("18 Nov 01:30 UTC.", "2026-11-18T01:30:00Z"));
+    }
+
+    #[test]
+    fn a_download_whose_time_passed_while_the_computer_was_off_starts_now() {
+        assert_eq!(waits_until("18T09:00", "17T17:00", None), time("09:00 UTC.", "2026-11-18T09:00:00Z"));
     }
 
     #[test]
@@ -841,6 +922,85 @@ pub(crate) mod tests {
         assert_eq!(v.deadline_unix, None);
         assert!(v.banner.is_none());
         assert!(!v.details.iter().any(|d| d.contains("24 Nov 2026")));
+    }
+
+    /// A build below the minimum, a week before its deadline, with a newer
+    /// release that isn't urgent; and the line that names the deadline.
+    fn below_the_minimum() -> (Snapshot, u64, &'static str) {
+        let mut s = snap();
+        newer(&mut s);
+        let f = s.feed.as_mut().unwrap();
+        f.min_supported = Some("0.1.0-rc.4".into());
+        f.deadline = Some("2026-11-24T12:00:00Z".into());
+        let deadline = f.deadline_unix().unwrap();
+        s.auto_rec = Some(AutoRecord {
+            version: "0.1.0-rc.4".into(),
+            first_seen: s.now,
+            download_at: s.now + 3 * 3600,
+            ..Default::default()
+        });
+        (s, deadline, "Install it before 24 Nov 2026, 12:00 UTC.")
+    }
+
+    #[test]
+    fn an_update_installed_by_hand_names_the_support_deadline_and_turns_red() {
+        let (mut s, deadline, line) = below_the_minimum();
+        s.auto = false;
+        for now in [s.now, deadline + 3600] {
+            s.now = now;
+            let v = render(&s);
+            assert!(v.details.iter().any(|d| d == line), "{:?}", v.details);
+            assert_eq!(v.tone, "red");
+            assert_eq!(v.banner.as_deref(), Some(format!("0.1.0-rc.4 is available. {line}").as_str()));
+        }
+    }
+
+    #[test]
+    fn an_automatic_update_names_the_support_deadline_in_a_quiet_note() {
+        let (mut s, _, line) = below_the_minimum();
+        let v = render(&s);
+        assert_eq!((v.tone.as_str(), v.banner.as_deref()), ("quiet", None));
+        assert!(v.details.iter().any(|d| d == line), "{:?}", v.details);
+        // A build the list still supports has no deadline.
+        s.feed.as_mut().unwrap().min_supported = Some("0.1.0-rc.3".into());
+        assert!(!render(&s).details.iter().any(|d| d == line));
+    }
+
+    #[test]
+    fn a_passed_support_deadline_is_red_while_an_automatic_update_is_on_its_way() {
+        let (mut s, deadline, line) = below_the_minimum();
+        s.now = deadline + 3600;
+        let version = "0.1.0-rc.4".to_string();
+        let downloading =
+            Dl::Downloading { version: version.clone(), done: 1, size: 94_000_000, rate: 1, eta_unix: None };
+        let failed = Dl::Failed { version: version.clone(), why: "HTTP 503".into() };
+        for (dl, ready, urgent) in [
+            (Dl::Idle, None, false),
+            (downloading, None, false),
+            (failed, None, false),
+            (Dl::Ready { version: version.clone() }, Some(version.clone()), false),
+            (Dl::Idle, None, true),
+        ] {
+            s.dl = dl;
+            s.ready_version = ready;
+            s.feed.as_mut().unwrap().releases[0].severity = urgent.then(|| "urgent".into());
+            let v = render(&s);
+            assert_eq!(v.tone, "red", "{}", v.headline);
+            let banner = v.banner.unwrap_or_default();
+            assert!(banner.starts_with(&v.headline) && banner.ends_with(line), "{banner}");
+        }
+    }
+
+    #[test]
+    fn a_passed_support_deadline_leaves_the_step_you_must_take_in_the_banner() {
+        let (mut s, deadline, _) = below_the_minimum();
+        s.now = deadline + 3600;
+        s.dl = Dl::Ready { version: "0.1.0-rc.4".into() };
+        s.ready_version = Some("0.1.0-rc.4".into());
+        s.uptime = 2 * 3600;
+        let v = render(&s);
+        assert!(v.headline.starts_with("Restart this computer to install it."), "{}", v.headline);
+        assert_eq!((v.tone.as_str(), v.banner.as_deref()), ("red", Some(v.headline.as_str())));
     }
 
     #[test]

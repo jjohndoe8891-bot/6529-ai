@@ -46,6 +46,10 @@ function setAudio(blob, name) {
   preview.src = URL.createObjectURL(blob);
   preview.hidden = false;
   $("#transcribe", HTMLButtonElement).disabled = false;
+  // The clip before it may still be on its way: its text would show beside
+  // this one.
+  if (speechController) speechController.abort();
+  speechController = null;
   transcribe();
 }
 
@@ -119,25 +123,30 @@ async function transcribe(event) {
   form.append("file", audio.blob, audio.name);
   form.append("model", model);
   form.append("response_format", "json");
-  speechController = new AbortController();
+  const controller = new AbortController();
+  speechController = controller;
   $("#transcribe", HTMLButtonElement).disabled = true;
   $("#transcribe-cancel", HTMLButtonElement).hidden = false;
   say(tr("Turning speech into text..."));
   try {
-    const response = await api("/v1/audio/transcriptions", { method: "POST", body: form, signal: speechController.signal });
+    const response = await api("/v1/audio/transcriptions", { method: "POST", body: form, signal: controller.signal });
     const type = response.headers.get("content-type") || "";
     /** @type {unknown} */
     const text = type.includes("json") ? (await response.json()).text : await response.text();
+    if (speechController !== controller) return;
     if (typeof text !== "string") throw new ApiError(0, tr("The API sent no text back."));
     $("#speech-text", HTMLTextAreaElement).value = text.trim();
     $("#speech-result", HTMLElement).hidden = false;
     say(text.trim() ? "" : tr("No speech was found in the audio."));
   } catch (err) {
-    say(errorText(err, tr("The API's answer could not be read as text.")), !isAbort(err));
+    if (speechController === controller) say(errorText(err, tr("The API's answer could not be read as text.")), !isAbort(err));
   } finally {
-    speechController = null;
-    $("#transcribe", HTMLButtonElement).disabled = false;
-    $("#transcribe-cancel", HTMLButtonElement).hidden = true;
+    // A newer clip's request keeps its own Cancel.
+    if (!speechController || speechController === controller) {
+      speechController = null;
+      $("#transcribe", HTMLButtonElement).disabled = false;
+      $("#transcribe-cancel", HTMLButtonElement).hidden = true;
+    }
   }
 }
 

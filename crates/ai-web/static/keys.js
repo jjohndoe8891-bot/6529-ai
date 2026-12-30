@@ -45,7 +45,7 @@ function keyItem(key) {
           const done = await callJson(`/ai/v1/keys/${key.id}`, "DELETE");
           if (fresh && fresh.id === done.id) fresh = null;
           flash(tr`The key "${done.name}" is revoked.`);
-          draw();
+          draw(true);
         } catch (err) {
           said.replaceChildren(errorRow(err));
         }
@@ -114,7 +114,7 @@ function makeForm() {
 /** @param {CreatedKeyReply} made */
 function freshCard(made) {
   const done = el("button", { type: "button", className: "btn btn-sm btn-ghost" }, icon("check", ""), el("span", { textContent: tr("Done") }));
-  done.addEventListener("click", () => { fresh = null; draw(); });
+  done.addEventListener("click", () => { fresh = null; draw(true); });
   return el("div", { className: "card you" },
     el("span", { className: "label", textContent: tr`Your new key, "${made.name}"` }),
     copyRow(made.key, tr("the new key")),
@@ -149,7 +149,7 @@ async function readAccount() {
   }
 }
 
-async function draw() {
+async function draw(keepDraft = false) {
   const root = $("#keys-root", HTMLElement);
   const mine = ++drawing;
   if (!root.firstChild) root.append(el("p", { className: "loading", textContent: tr("Reading the keys...") }));
@@ -186,7 +186,7 @@ async function draw() {
         card(tr("App keys"),
           items.length ? el("div", { className: "keylist" }, ...items) : el("p", { className: "cap", textContent: tr("None yet.") }),
           el("p", { className: "cap mt12", textContent: tr("App keys, and API keys in gateway mode, are one list. The owner token isn't in it.") })),
-        makeForm()),
+        (keepDraft && root.querySelector("#newkey-name")?.closest(".card")) || makeForm()),
       el("aside", { className: "ai-side" }, ...account.cards, browserCard())));
 }
 

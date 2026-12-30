@@ -10,6 +10,7 @@ import { callJson } from "./api.js";
 import { formatBytes, formatUtc, offerSwitchBody, pinBody } from "./format.js";
 import { ipfsDoes, ipfsExposes, ipfsFirewall, ipfsModelWords, ipfsRoom, ipfsStateWords, ipfsTraffic, storageBody } from "./ipfs-words.js";
 import { btn, el, icon } from "./page.js";
+import { followWhileBusy } from "./poll.js";
 import { card, errorRow, facts, field, howBox, mark, pressed, setrow, switchEl } from "./ui.js";
 
 /**
@@ -110,6 +111,8 @@ function announceRow(v, ctx) {
         await callJson("/ai/v1/ipfs/settings", "POST", { announce: on });
         ctx.reload();
       } catch (err) {
+        sw.classList.toggle("on", v.announce);
+        sw.setAttribute("aria-checked", String(v.announce));
         said.replaceChildren(errorRow(err));
       }
     });
@@ -263,6 +266,8 @@ export const ipfsSection = {
     } else if (v.state === "off") {
       box.replaceChildren(offCard(v, ctx));
     } else {
+      // The switch may return before Kubo settles. Only follow the form-free view.
+      if (v.state === "starting" || v.state === "stopping") followWhileBusy(box, ctx.reload, 3000);
       const off = btn(tr("Turn IPFS off"), "btn-sm btn-ghost", () => { callJson("/ai/v1/offers/ipfs", "POST", offerSwitchBody(false)).finally(() => ctx.reload()); });
       box.replaceChildren(card("IPFS",
         el("p", { className: "small", textContent: ipfsStateWords(v) }),

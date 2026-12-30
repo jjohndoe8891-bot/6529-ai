@@ -195,7 +195,9 @@ export async function readAloud(key, text, changed) {
       playing = audio;
       await new Promise((resolve, reject) => {
         audio.addEventListener("ended", resolve, { once: true });
-        audio.addEventListener("pause", resolve, { once: true });
+        // Only Stop ends a piece early. A pause from outside the page, by a
+        // headset's key or as headphones come out, holds it to play on.
+        controller.signal.addEventListener("abort", resolve, { once: true });
         audio.addEventListener("error", () => reject(new Error(tr("This browser could not play the audio."))), { once: true });
         audio.play().catch(reject);
       });

@@ -554,7 +554,8 @@ async function runCalls(turn, calls, io) {
       run.state = "asking";
       run.preview = await preview(call, io.ctx, io.call);
       io.changed(turn);
-      const said = await io.ask(turn, run, call);
+      // Stop during that look found no question to end.
+      const said = io.stopped() ? "stop" : await io.ask(turn, run, call);
       if (said === "stop" || io.stopped()) {
         Object.assign(run, { state: "stopped", forModel: stoppedText(call.name) });
         stop = true;

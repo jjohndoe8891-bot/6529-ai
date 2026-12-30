@@ -45,9 +45,13 @@ impl Label {
     }
 }
 
+/// U1 before a check has succeeded since the start: the list kept from
+/// before says so.
+pub const NEWEST: &str = "You're on the newest release.";
+
 /// U1.
 pub fn up_to_date(checked: u64, now: u64) -> String {
-    format!("You're on the newest release. Checked {}.", clock(checked, now))
+    format!("{NEWEST} Checked {}.", clock(checked, now))
 }
 
 /// U2.

@@ -195,9 +195,8 @@ function walletCard(w, ctx) {
     rows.push(setrow(tr("First credit"), tr("This address hasn't signed on the chain yet, so a transfer to it is held until it claims it here. A held credit is at least 1 $fake6529."), mark("off", tr("None held"))));
   }
   if (!w.unlocked) {
-    // The transfer's boxes are hidden while locked: what was typed in them
-    // goes, and holds no poll back.
-    Object.assign(draft, { to: "", amount: "" });
+    // Neither hidden transfer fields nor the channel picker should hold the poll.
+    Object.assign(draft, { to: "", amount: "", openTo: "" });
     const go = btn(tr("Unlock"), "btn-sm btn-primary", null);
     go.addEventListener("click", () => pressed(go, () => act("wallet", () => callJson("/ai/v1/chain/wallet/unlock", "POST", { passphrase: draft.passphrase }), ctx)));
     return card(tr("Chain wallet"), ...rows, el("div", { className: "ai-form mt12" }, ...passFields(w, false)), el("div", { className: "btns mt12" }, go), failed("wallet"),
@@ -481,9 +480,14 @@ function channelsCard(c, w, providers, list, ctx) {
     const days = el("input", { id: "chain-open-days", value: draft.openDays, autocomplete: "off", inputMode: "numeric" });
     days.addEventListener("input", () => { draft.openDays = days.value; });
     const go = btn(tr("Open the channel"), "btn-sm btn-primary", null);
-    go.addEventListener("click", () => pressed(go, () => act("channels", () => callJson("/ai/v1/chain/wallet/send", "POST",
-      { action: "open", to: draft.openTo, amount: draft.openAmount.trim(), days: Number(draft.openDays) || 7 }), ctx)
-      .then(() => { if (!draft.error) draft.openTo = ""; })));
+    days.required = true;
+    days.pattern = "0*([1-9]|[1-8][0-9]|90)";
+    go.addEventListener("click", () => {
+      if (!days.reportValidity()) return;
+      pressed(go, () => act("channels", () => callJson("/ai/v1/chain/wallet/send", "POST",
+        { action: "open", to: draft.openTo, amount: draft.openAmount.trim(), days: Number(days.value) }), ctx)
+        .then(() => { if (!draft.error) draft.openTo = ""; }));
+    });
     form = el("div", { className: "mt16" }, el("b", { textContent: tr("Open a channel") }),
       el("div", { className: "ai-form mt8" },
         field(tr("Provider"), pick, tr("Requests to it then pay from the channel, at the prices its offers name.")),
