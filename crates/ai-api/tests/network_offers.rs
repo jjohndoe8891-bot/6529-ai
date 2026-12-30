@@ -158,6 +158,7 @@ struct Computer {
     client: reqwest::Client,
     net: Arc<Net>,
     offers: Arc<Offers>,
+    state: Arc<ApiState>,
     _running: Running,
 }
 
@@ -195,9 +196,9 @@ async fn computer_in(offers: Arc<Offers>, providers: Vec<ai_net::Multiaddr>, dat
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = ApiState::with_offers(engines, store, OWNER.into(), Mode::Local, offers.clone(), None).unwrap();
     state.set_network(Some(net.clone()));
-    let running = serve_local(state, 0).await.unwrap();
+    let running = serve_local(state.clone(), 0).await.unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    Computer { api: format!("http://127.0.0.1:{}", running.port), client, net, offers, _running: running }
+    Computer { api: format!("http://127.0.0.1:{}", running.port), client, net, offers, state, _running: running }
 }
 
 impl Computer {
@@ -691,6 +692,96 @@ async fn a_sessions_request_leaves_through_another_providers_proxy() {
     let (status, e) = vm_host.post("/ai/v1/vm/sessions", body).await;
     assert_eq!((status, e["error"]["code"].as_str()), (503, Some("offer_unavailable")), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session on a VM host that leaves through another provider's proxy, and
+/// a connection to a site as the VM host's proxy makes it for the session.
+struct ThroughAProvider {
+    dir: PathBuf,
+    site: SocketAddr,
+    exit: Computer,
+    vm_proxy: Arc<EgressOffer>,
+    vm_host: Computer,
+    id: String,
+    client: ClientId,
+}
+
+impl ThroughAProvider {
+    async fn new(tag: &str) -> ThroughAProvider {
+        let dir = temp_dir(tag);
+        let exit_offers = Offers::new();
+        let exit_proxy = egress(&dir.join("exit")).await;
+        exit_offers.set_state(Offer::InternetAccess, OfferState::Running { detail: None });
+        exit_offers.set_egress(Some(exit_proxy));
+        let exit = computer(exit_offers, vec![]).await;
+        exit.provide(&["internet-access"]);
+        let vm_offers = Offers::new();
+        let vm_proxy = vm_offer(&dir.join("vm"), &vm_offers).await;
+        let vm_host = computer(vm_offers, vec![exit.addr()]).await;
+        let peer = vm_host.wait_for("internet-access").await;
+        let mut body = session_body();
+        body["policy"] = json!({"egress_provider": peer, "allow": ["127.0.0.1"]});
+        let (status, view) = vm_host.post("/ai/v1/vm/sessions", body).await;
+        assert_eq!(status, 201, "{view}");
+        let id = view["id"].as_str().unwrap().to_string();
+        let client = ClientId::new(view["record"]["egress_log"].as_str().unwrap()).unwrap();
+        ThroughAProvider { dir, site: site().await, exit, vm_proxy, vm_host, id, client }
+    }
+
+    async fn connect(&self) -> Result<(), String> {
+        let c = self.vm_proxy.egress.open_connection(&self.client, "127.0.0.1", self.site.port()).await;
+        c.map(drop).map_err(|e| format!("{} {}", e.status, e.message))
+    }
+
+    /// Stops the VM host's network and starts it again, as the service does
+    /// when the page changes it, under the peer key `key`.
+    async fn restart_network(&mut self, key: &Keypair) {
+        self.vm_host.state.set_network(None);
+        self.vm_host.net.stop().await;
+        let off = self.connect().await.unwrap_err();
+        assert!(off.starts_with("502 "), "nothing leaves from this computer's own address: {off}");
+        let config = NetConfig { peer_key: key.clone(), ..net_config(vec![self.exit.addr()], None) };
+        self.vm_host.net = Arc::new(Net::start(config).await.unwrap());
+        self.vm_host.state.set_network(Some(self.vm_host.net.clone()));
+        self.vm_host.wait_for("internet-access").await;
+    }
+
+    /// Stops the session, and returns what its record says of the provider.
+    async fn stop(self) -> Value {
+        let (status, ended) = self.vm_host.post(&format!("/ai/v1/vm/sessions/{}/stop", self.id), json!({})).await;
+        assert_eq!(status, 200, "{ended}");
+        let _ = std::fs::remove_dir_all(&self.dir);
+        ended["egress_provider"].clone()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_keeps_its_access_through_another_provider_when_the_network_restarts() {
+    let mut s = ThroughAProvider::new("net-restart").await;
+    assert_eq!(s.connect().await, Ok(()));
+    // A computer that serves nothing has a new peer ID after a restart; one
+    // that serves keeps its own.
+    let key = Keypair::generate_ed25519();
+    for _ in 0..2 {
+        s.restart_network(&key).await;
+        assert_eq!(s.connect().await, Ok(()));
+    }
+    let tunnel = ai_net::egress::client_id(&s.vm_host.net.peer_id(), &s.id);
+    let ep = s.stop().await;
+    assert_eq!((ep["client"].as_str(), &ep["error"]), (Some(tunnel.as_str()), &Value::Null), "{ep}");
+    assert!(ep["records"].is_object(), "{ep}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_keeps_its_access_through_another_provider_while_the_network_runs() {
+    let s = ThroughAProvider::new("net-stays").await;
+    for _ in 0..3 {
+        assert_eq!(s.connect().await, Ok(()));
+    }
+    let tunnel = ai_net::egress::client_id(&s.vm_host.net.peer_id(), &s.id);
+    let ep = s.stop().await;
+    assert_eq!((ep["client"].as_str(), &ep["error"]), (Some(tunnel.as_str()), &Value::Null), "{ep}");
+    assert!(ep["records"].is_object(), "{ep}");
 }
 
 /// Asks `check` every 100 ms, for up to 10 seconds, until it has an answer.

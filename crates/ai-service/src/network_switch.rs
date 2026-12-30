@@ -895,4 +895,264 @@ mod tests {
         peer.stop().await;
         let _ = std::fs::remove_dir_all(&data);
     }
+
+    /// Turns the network on through the API while another program holds its
+    /// port, frees the port, and returns whether the network then runs. The
+    /// client waits for the answer, or `leaves` once the choice is kept.
+    async fn turned_on_over_a_connection(tag: &str, leaves: bool) -> bool {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let data = temp(tag);
+        let (engines, state) = engines_and_state();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = NetworkConfig {
+            name: "6529-ai-leaves-test".into(),
+            listen: Some(vec![format!("/ip4/127.0.0.1/tcp/{}", held.local_addr().unwrap().port())]),
+            transport: Some(Transport::Direct),
+            ..NetworkConfig::default()
+        };
+        let catalog = Catalog { models: Vec::new() };
+        let s = Switch::start(&base, data.clone(), engines, &catalog, &[], false, state.clone(), vec![]).await.unwrap();
+        let api = ai_api::serve_local(state.clone(), 0).await.unwrap();
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", api.port)).await.unwrap();
+        let body = "{\"use\": true, \"serve\": false}";
+        let head = format!("Host: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n", api.port, state.owner_token);
+        let length = format!("Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close", body.len());
+        let request = format!("POST /ai/v1/network HTTP/1.1\r\n{head}{length}\r\n\r\n{body}");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        while setup::load_network(&data).unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut answer = Vec::new();
+        if leaves {
+            socket.shutdown().await.unwrap();
+            socket.read_to_end(&mut answer).await.unwrap();
+            assert!(answer.is_empty(), "the client left before the answer");
+        }
+        drop(held);
+        if !leaves {
+            socket.read_to_end(&mut answer).await.unwrap();
+            assert!(answer.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&answer));
+        }
+        // Longer than the wait before the next try to listen.
+        for _ in 0..30 {
+            if state.network().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let runs = state.network().is_some();
+        let v = s.choice();
+        assert!(v.use_network && v.failed.is_none(), "the choice is kept as on: {v:?}");
+        s.stop().await;
+        api.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+        runs
+    }
+
+    #[tokio::test]
+    async fn a_network_turned_on_starts_even_when_the_client_leaves() {
+        assert!(turned_on_over_a_connection("client-leaves", true).await, "kept as on, but the network is off");
+    }
+
+    #[tokio::test]
+    async fn a_network_turned_on_starts_when_the_client_waits() {
+        assert!(turned_on_over_a_connection("client-waits", false).await, "kept as on, but the network is off");
+    }
+
+    #[tokio::test]
+    async fn a_change_asked_for_as_the_service_stops_starts_nothing() {
+        let data = temp("stops");
+        let (engines, state) = engines_and_state();
+        let base = NetworkConfig {
+            name: "6529-ai-stops-test".into(),
+            transport: Some(Transport::Direct),
+            ..NetworkConfig::default()
+        };
+        let catalog = Catalog { models: Vec::new() };
+        let s = Switch::start(&base, data.clone(), engines, &catalog, &[], false, state.clone(), vec![]).await.unwrap();
+        let on = NetworkChoice { use_network: true, serve: false };
+        let (asked, ()) = tokio::join!(s.set(on), s.stop());
+        assert_eq!(asked, Err("the service is stopping".to_string()));
+        assert!(state.network().is_none(), "nothing runs after the stop");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A switch on a config with one provider that gives only a direct
+    /// address, on the direct transport, with the network off, so no test
+    /// here starts Tor.
+    async fn one_direct_provider(tag: &str) -> (Arc<Switch>, PathBuf) {
+        let data = temp(tag);
+        let (engines, state) = engines_and_state();
+        let base = NetworkConfig {
+            name: "6529-ai-one-direct-test".into(),
+            providers: vec![ProviderSpec { contact: vec![ONLY_DIRECT.into()], account: None }],
+            transport: Some(Transport::Direct),
+            ..NetworkConfig::default()
+        };
+        let catalog = Catalog { models: Vec::new() };
+        let s = Switch::start(&base, data.clone(), engines, &catalog, &[], false, state, vec![]).await.unwrap();
+        (s, data)
+    }
+
+    const ONLY_DIRECT: &str = "/ip4/198.51.100.7/tcp/4529";
+
+    /// The check a change to Tor makes before the network stops.
+    fn check_on_tor(s: &Switch) -> Result<(), String> {
+        let on_tor = NetworkFile { use_network: true, transport: Some("tor".into()), ..s.current().0 };
+        s.parts.checked(&s.base, &on_tor).map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn a_direct_provider_removed_on_the_page_doesnt_block_tor() {
+        let (s, data) = one_direct_provider("removed-tor").await;
+        s.remove_provider(ONLY_DIRECT).unwrap();
+        assert_eq!(check_on_tor(&s), Ok(()));
+        s.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_direct_provider_still_in_use_blocks_tor() {
+        let (s, data) = one_direct_provider("used-tor").await;
+        let e = check_on_tor(&s).unwrap_err();
+        assert!(e.contains("provider 1 gives no onion address"), "{e}");
+        s.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// With the network off, so the transport changes without starting Tor.
+    #[tokio::test]
+    async fn a_direct_provider_isnt_put_back_while_the_transport_is_tor() {
+        let (s, data) = one_direct_provider("back-tor").await;
+        let back = || ProviderBody { contact: vec![ONLY_DIRECT.into()], account: None };
+        let transport = |t: &str| NetworkSettings { transport: Some(t.into()), ..NetworkSettings::default() };
+        s.remove_provider(ONLY_DIRECT).unwrap();
+        s.settings(transport("tor")).await.unwrap();
+        let e = s.add_provider(back()).unwrap_err();
+        assert!(e.contains("the contact gives no onion address"), "{e}");
+        assert_eq!((s.choice().removed.len(), check_on_tor(&s)), (1, Ok(())), "it stays left out");
+        s.settings(transport("direct")).await.unwrap();
+        s.add_provider(back()).unwrap();
+        assert_eq!((s.choice().removed.len(), s.choice().list.len()), (0, 1));
+        s.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Removes a config provider on the page, starts again with a config
+    /// that still lists it, or `gone` with one that doesn't, adds it on the
+    /// page, and returns where the list then has it from.
+    async fn removed_then_added(tag: &str, gone: bool) -> Vec<Source> {
+        let data = temp(tag);
+        let (engines, state) = engines_and_state();
+        let catalog = Catalog { models: Vec::new() };
+        let at = "/ip4/198.51.100.7/tcp/4529";
+        let without = NetworkConfig {
+            name: "6529-ai-added-again-test".into(),
+            transport: Some(Transport::Direct),
+            ..NetworkConfig::default()
+        };
+        let spec = ProviderSpec { contact: vec![at.into()], account: None };
+        let with = NetworkConfig { providers: vec![spec], ..without.clone() };
+        let start = |c: NetworkConfig| {
+            let (data, engines, state, catalog) = (data.clone(), engines.clone(), state.clone(), &catalog);
+            async move { Switch::start(&c, data, engines, catalog, &[], false, state, vec![]).await.unwrap() }
+        };
+        let s = start(with.clone()).await;
+        s.remove_provider(at).unwrap();
+        assert!(s.choice().list.is_empty());
+        s.stop().await;
+        let s = start(if gone { without } else { with }).await;
+        s.add_provider(ProviderBody { contact: vec![at.into()], account: None }).unwrap();
+        let v = s.choice();
+        assert!(v.removed.is_empty(), "{v:?}");
+        s.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+        v.list.iter().map(|p| p.source).collect()
+    }
+
+    #[tokio::test]
+    async fn a_removed_provider_that_left_the_config_is_added_by_the_page() {
+        assert_eq!(removed_then_added("left-config", true).await, [Source::Page]);
+    }
+
+    #[tokio::test]
+    async fn a_removed_provider_still_in_the_config_is_put_back() {
+        assert_eq!(removed_then_added("still-config", false).await, [Source::Config]);
+    }
+
+    /// Turns the network on while another program holds its port, so the
+    /// start fails and the choice goes back, and adds a provider before the
+    /// change or `meanwhile`. Returns the page's providers now, those in the
+    /// file, and those after the service starts again.
+    async fn added_around_a_failed_change(tag: &str, meanwhile: bool) -> [usize; 3] {
+        let data = temp(tag);
+        let (engines, state) = engines_and_state();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = NetworkConfig {
+            name: "6529-ai-failed-change-test".into(),
+            listen: Some(vec![format!("/ip4/127.0.0.1/tcp/{}", held.local_addr().unwrap().port())]),
+            transport: Some(Transport::Direct),
+            ..NetworkConfig::default()
+        };
+        let catalog = Catalog { models: Vec::new() };
+        let start = || Switch::start(&base, data.clone(), engines.clone(), &catalog, &[], false, state.clone(), vec![]);
+        let s = start().await.unwrap();
+        let add = || {
+            let contact = vec!["/ip4/198.51.100.7/tcp/4529".into()];
+            s.add_provider(ProviderBody { contact, account: None }).unwrap();
+        };
+        if !meanwhile {
+            add();
+        }
+        let during = async {
+            while !s.choice().use_network {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if meanwhile {
+                add();
+            }
+        };
+        let (changed, ()) = tokio::join!(s.set(NetworkChoice { use_network: true, serve: false }), during);
+        assert!(changed.unwrap_err().contains("cannot listen on"));
+        assert!(!s.choice().use_network, "the choice goes back");
+        let now = s.choice().added;
+        let in_file = setup::load_network(&data).unwrap().map_or(0, |f| f.providers.len());
+        s.stop().await;
+        let again = start().await.unwrap();
+        let after = again.choice().added;
+        assert!(!again.choice().use_network);
+        again.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+        [now, in_file, after]
+    }
+
+    #[tokio::test]
+    async fn a_provider_added_during_a_failed_change_stays() {
+        assert_eq!(added_around_a_failed_change("added-during", true).await, [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_provider_added_before_a_failed_change_stays() {
+        assert_eq!(added_around_a_failed_change("added-before", false).await, [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn the_config_decides_again_after_a_failed_change() {
+        let data = temp("config-again");
+        let (engines, state) = engines_and_state();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = NetworkConfig {
+            name: "6529-ai-config-again-test".into(),
+            listen: Some(vec![format!("/ip4/127.0.0.1/tcp/{}", held.local_addr().unwrap().port())]),
+            transport: Some(Transport::Direct),
+            ..NetworkConfig::default()
+        };
+        let catalog = Catalog { models: Vec::new() };
+        let s = Switch::start(&base, data.clone(), engines, &catalog, &[], false, state, vec![]).await.unwrap();
+        s.set(NetworkChoice { use_network: true, serve: false }).await.unwrap_err();
+        assert!(!s.choice().from_page && !s.choice().use_network);
+        assert_eq!(setup::load_network(&data).unwrap(), None, "no file is left");
+        s.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }

@@ -1108,4 +1108,57 @@ mod tests {
         assert_eq!(refusals, 5);
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// Proposes four documents on one trusted and two untrusted sources, read
+    /// before the wake took its copy of the file or, as a wake reads new
+    /// text, after it: how many were kept, and why each other wasn't.
+    async fn kept_citing(tag: &str, read_before: bool) -> (usize, Vec<String>) {
+        let d = crate::champions::knowledge::tests::temp(tag);
+        let cs = super::super::Champions::load(Some(d.clone()));
+        let mut new = super::super::tests::sample_new("Scribe");
+        new.charter = file().charter;
+        let c = cs.create(new).await.unwrap();
+        let read = |url: &str, trusted: bool| Input {
+            source: c.source_for(url, "aa", trusted, 1).unwrap(),
+            url: url.into(),
+            trusted,
+            sha256: "aa".into(),
+            text: "t".into(),
+            new: true,
+        };
+        let urls = [("https://example.org/", true), ("https://example.com/", false), ("https://example.net/", false)];
+        if read_before {
+            for (u, t) in urls {
+                read(u, t);
+            }
+        }
+        let f = c.snapshot();
+        let inputs = urls.map(|(u, t)| read(u, t));
+        let [t, u1, u2] = [inputs[0].source, inputs[1].source, inputs[2].source];
+        let acc =
+            |title: &str, sources: Vec<u32>| Accept { store: 0, title: title.into(), text: "Body.".into(), sources };
+        let proposed = [
+            acc("From a trusted source", vec![t]),
+            acc("From two untrusted sources", vec![u1, u2]),
+            acc("From one untrusted source", vec![u1]),
+            acc("Citing what it never read", vec![99]),
+        ];
+        let caps = f.charter.check(&f.name).unwrap();
+        let kept = accept_documents(&c, 1, &f, &caps, &inputs, &proposed).unwrap();
+        let refused = c.log_tail(20).into_iter().filter(|e| e.kind == "refuse").map(|e| e.text).collect();
+        let _ = std::fs::remove_dir_all(&d);
+        (kept, refused)
+    }
+
+    #[tokio::test]
+    async fn a_document_citing_a_source_first_read_this_wake_is_kept() {
+        let (kept, refused) = kept_citing("cite-new", false).await;
+        assert_eq!((kept, refused.len()), (2, 2), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn a_document_citing_a_source_read_before_this_wake_is_kept() {
+        let (kept, refused) = kept_citing("cite-known", true).await;
+        assert_eq!((kept, refused.len()), (2, 2), "{refused:?}");
+    }
 }
