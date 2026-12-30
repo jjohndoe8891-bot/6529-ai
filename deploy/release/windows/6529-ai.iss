@@ -559,22 +559,15 @@ begin
   if I = 0 then
     Exit;
   S := Copy(S, 1, I - 1);
-  // PowerShell writes an apostrophe and a few other ASCII characters as
-  // \u and four hex digits.
-  I := 1;
-  while I <= Length(S) do
-    if (S[I] = '\') and (Copy(S, I + 1, 1) = 'u') then
-    begin
-      Result := Result + Chr(StrToInt('$' + Copy(S, I + 2, 4)));
-      I := I + 6;
-    end
-    else
-    begin
-      if S[I] = '\' then
-        I := I + 1;
-      Result := Result + Copy(S, I, 1);
-      I := I + 1;
-    end;
+  // PowerShell writes an apostrophe and an ampersand as \u and four hex
+  // digits. "|" can't be in a path, so it holds the place of a backslash.
+  // Whole pieces are replaced, since building the path from single
+  // characters turns those outside the code page into "?".
+  StringChangeEx(S, '\\', '|', True);
+  StringChangeEx(S, '\u0027', '''', True);
+  StringChangeEx(S, '\u0026', '&', True);
+  StringChangeEx(S, '|', '\', True);
+  Result := S;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

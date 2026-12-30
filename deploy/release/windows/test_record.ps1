@@ -59,7 +59,7 @@ end;
     # Jose, ursula and a name with a space are the controls. This file is
     # ASCII, so the others are spelled by code: an e with an acute accent,
     # and two Chinese characters.
-    $names = 'Jose', 'ursula', 'Ann Lee', "O'Brien", ('Jos' + [char]0xe9), ([string][char]0x674e + [char]0x96f7)
+    $names = 'Jose', 'ursula', 'Ann Lee', "O'Brien", 'u0027 & Co', ('Jos' + [char]0xe9), ([string][char]0x674e + [char]0x96f7)
     foreach ($name in $names) {
         $Data = "C:\Users\$name\AppData\Local\6529-ai"
         . $write
