@@ -334,6 +334,47 @@ async fn host_with_key(dir: &Path, kubo: Option<Arc<IpfsOffer>>, owner_key: [u8;
     Host { env, offers, backend, dir: dir.to_path_buf() }
 }
 
+async fn check_sleeping_slot(tag: &str, range: SessionRange) {
+    let dir = temp_dir(tag);
+    let h = host(&dir, None).await;
+    let mut sleepy = create("nap");
+    sleepy["sleep"] = json!({});
+    assert_eq!(h.env.post("/ai/v1/vm/sessions", sleepy).await.0, 201);
+    assert_eq!(h.env.post("/ai/v1/vm/sessions/nap/sleep", json!({})).await.0, 200);
+    let proxy = h.offers.host().unwrap().proxy();
+    let vm = HostBackend {
+        helper: None,
+        backend: h.backend.clone(),
+        max: max_limits(),
+        images: dir.join("images"),
+        max_sessions: 4,
+    };
+    let restarted =
+        Arc::new(HostOffer::new(BTreeMap::from([(Offer::Vm, vm)]), dir.join("host/checkpoints"), range, proxy));
+    h.offers.set_host(Some(restarted.clone()));
+    assert_eq!(restarted.asleep_sessions()[0].net.index, 0);
+    for (id, index) in [("next", 1), ("reuse", 0)] {
+        let (status, v) = h.env.post("/ai/v1/vm/sessions", create(id)).await;
+        assert_eq!(status, 201, "{v}");
+        let ip = restarted.guest_addr(&SessionId::new(id).unwrap()).await.unwrap();
+        assert_eq!(ip, SessionNet::for_index(range, index, proxy).guest_ip);
+        if index == 1 {
+            assert_eq!(h.env.post("/ai/v1/vm/sessions/nap/stop", json!({})).await.0, 200);
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn sleeping_slot_stays_reserved_in_the_same_range() {
+    check_sleeping_slot("same-range", SessionRange::DEFAULT).await;
+}
+
+#[tokio::test]
+async fn sleeping_slot_stays_reserved_after_range_change() {
+    check_sleeping_slot("new-range", "172.30.0.0/16".parse().unwrap()).await;
+}
+
 fn create(id: &str) -> Value {
     json!({
         "id": id,

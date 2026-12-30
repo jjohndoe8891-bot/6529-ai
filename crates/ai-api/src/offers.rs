@@ -867,7 +867,9 @@ impl HostOffer {
                     s.net.guest_ip,
                     s.net.proxy
                 );
-            } else if pool.claim(s.net.index).is_none() {
+            }
+            // The helper and tap names reserve the index across ranges.
+            if pool.claim(s.net.index).is_none() {
                 log::warn!("session {} sleeps in slot {}, which another sleeping session holds", s.id, s.net.index);
             }
         }
@@ -2227,7 +2229,7 @@ impl HostOffer {
             record.egress = s.egress.clone();
         }
         asleep::remove(&self.asleep, id).map_err(|e| HostFail::Host(HostError::Io(e)))?;
-        if s.net == SessionNet::for_index(self.range(), s.net.index, self.proxy) {
+        if !asleep::list(&self.asleep).iter().any(|other| other.net.index == s.net.index) {
             lock(&self.pool).release(s.net.index);
         }
         Ok(record)
