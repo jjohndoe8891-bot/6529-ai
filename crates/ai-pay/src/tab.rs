@@ -215,6 +215,16 @@ impl PayerTab {
         SignedVoucher { voucher, sig }
     }
 
+    /// What an opening voucher for `n_in` input tokens authorizes.
+    fn opening_want(&self, n_in: u64) -> u128 {
+        self.charged.saturating_add(self.terms.prices.charge(n_in, 0)).saturating_add(self.terms.credit())
+    }
+
+    /// Whether the deposit covers [`PayerTab::open`] for `n_in` input tokens.
+    pub fn fits(&self, n_in: u64) -> bool {
+        self.opening_want(n_in) <= self.deposited
+    }
+
     /// The opening voucher of a request whose input is at most `n_in`
     /// tokens. The payer can't count the input without the model's
     /// tokenizer, so it passes a bound it can count: the request's size in
@@ -226,8 +236,8 @@ impl PayerTab {
     ///
     /// When the deposit can't cover the input and the credit window.
     pub fn open(&mut self, n_in: u64, now_ms: u64) -> Result<SignedVoucher, String> {
-        let want = self.charged.saturating_add(self.terms.prices.charge(n_in, 0)).saturating_add(self.terms.credit());
-        if want > self.deposited {
+        let want = self.opening_want(n_in);
+        if !self.fits(n_in) {
             return Err(format!(
                 "the channel holds {} and this request needs {want} authorized: top it up or open another",
                 self.deposited
