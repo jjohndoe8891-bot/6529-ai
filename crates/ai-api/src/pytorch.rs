@@ -122,8 +122,7 @@ pub async fn start(
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let key = crate::offers::hex(&ai_store::random_bytes(24));
     let session_id = session_of(&entry.model.id)?;
-    let model =
-        Arc::new(Model { offers, entry, dir, code, opts, key: key.clone(), session_id, held: Mutex::new(None) });
+    let model = Arc::new(Model { offers, entry, dir, code, opts, key: key.clone(), session_id, held: Arc::default() });
     let (stop, stopped) = watch::channel(false);
     tokio::spawn(accept(listener, model.clone(), stopped));
     Ok(PyTorchEngine { base_url: format!("http://127.0.0.1:{port}"), key, model, stop })
@@ -167,7 +166,7 @@ async fn accept(listener: TcpListener, model: Arc<Model>, mut stop: watch::Recei
     }
 }
 
-async fn handle(req: Request<Incoming>, model: &Model) -> Response<Body> {
+async fn handle(req: Request<Incoming>, model: &Arc<Model>) -> Response<Body> {
     let authorized = req
         .headers()
         .get(hyper::header::AUTHORIZATION)
@@ -399,7 +398,7 @@ struct Model {
     session_id: SessionId,
     /// The model's session, once a request made it. Holding the lock is
     /// one request's turn.
-    held: Mutex<Option<Held>>,
+    held: Arc<Mutex<Option<Held>>>,
 }
 
 fn unavailable(message: impl Into<String>) -> Fail {
@@ -407,7 +406,7 @@ fn unavailable(message: impl Into<String>) -> Fail {
 }
 
 impl Model {
-    async fn generate(&self, body: &[u8]) -> Result<Value, Fail> {
+    async fn generate(self: &Arc<Self>, body: &[u8]) -> Result<Value, Fail> {
         let ask = ask_of(body).map_err(Fail::Bad)?;
         let host = self.offers.host().ok_or_else(|| {
             unavailable(format!(
@@ -415,7 +414,7 @@ impl Model {
                 self.entry.model.id
             ))
         })?;
-        let mut held = self.held.lock().await;
+        let mut held = self.held.clone().lock_owned().await;
         let started = Instant::now();
         // Made again when it ended, as from the Provider screen, or when the
         // session under its ID isn't the one the engine made.
@@ -432,7 +431,17 @@ impl Model {
                 if let Some(h) = held.take() {
                     log::warn!("{}: session {} is gone or not its own; making it again", self.entry.model.id, h.id);
                 }
-                *held = Some(self.make_session(&host).await?);
+                // In a task that keeps the turn: a session is made even when
+                // the client leaves, and must be in `held` before the model's
+                // removal looks there for the one to end.
+                let (model, host) = (self.clone(), host.clone());
+                let setup = tokio::spawn(async move {
+                    *held = Some(model.make_session(&host).await?);
+                    Ok(held)
+                });
+                held = setup
+                    .await
+                    .map_err(|_| unavailable(format!("{}: its session's setup stopped", self.entry.model.id)))??;
             }
             Next::Refuse => {
                 let id = held.as_ref().map(|h| h.id.to_string()).unwrap_or_default();
