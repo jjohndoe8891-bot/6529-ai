@@ -9,6 +9,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ai_api::offers::{EgressOffer, HostBackend, HostOffer, IpfsOffer};
 use ai_api::{serve_local, ApiState, Mode, Offers, Running};
@@ -31,6 +32,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const OWNER: &str = "owner-token-for-suspend-tests";
@@ -96,6 +98,8 @@ struct KuboState {
     pins: BTreeSet<String>,
     /// Each command with its query, in order.
     seen: Vec<String>,
+    /// While set, an `add` answers only once it has a permit.
+    hold_add: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 async fn fake_kubo(state: Arc<Mutex<KuboState>>) -> SocketAddr {
@@ -121,6 +125,11 @@ async fn kubo_answer(req: Request<Incoming>, st: Arc<Mutex<KuboState>>) -> Resul
         raw_query.split('&').filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
     let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
     let arg = query.get("arg").cloned().unwrap_or_default();
+    let hold = st.lock().unwrap().hold_add.clone().filter(|_| path == "add");
+    if let Some(hold) = &hold {
+        st.lock().unwrap().seen.push("add waits".into());
+        drop(hold.acquire().await);
+    }
     let mut s = st.lock().unwrap();
     s.seen.push(format!("{path}?{raw_query}"));
     let ok = |v: Value| Response::new(Full::new(Bytes::from(v.to_string())));
@@ -421,6 +430,63 @@ async fn a_checkpoint_goes_to_ipfs_and_its_record_names_the_cid() {
     let (_, v) = h.env.get("/ai/v1/vm/sessions/w-1").await;
     assert_eq!(v["record"]["checkpoints"][0]["cid"], cp["cid"]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Asks for a checkpoint while Kubo's `add` waits, then closes the
+/// connection (`disconnect`) or lets Kubo answer. Returns the encrypted
+/// files left in the staging folder.
+async fn encrypted_copies_after_a_checkpoint_call(tag: &str, disconnect: bool) -> Vec<String> {
+    let dir = temp_dir(tag);
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let kubo = Arc::new(Mutex::new(KuboState { hold_add: Some(release.clone()), ..KuboState::default() }));
+    let h = host(&dir, Some(ipfs_offer(fake_kubo(kubo.clone()).await, 1_000_000))).await;
+    let (status, v) = h.env.post("/ai/v1/vm/sessions", create("w-1")).await;
+    assert_eq!(status, 201, "{v}");
+    let staging = dir.join("host").join("checkpoints-new");
+    let copies = || tars_in(&staging).into_iter().filter(|f| f.starts_with(".seal")).collect::<Vec<_>>();
+
+    let address = h.env.api.strip_prefix("http://").unwrap().to_string();
+    let mut call = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let request = format!(
+        "POST /ai/v1/vm/sessions/w-1/checkpoint HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {OWNER}\r\n\
+         Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    call.write_all(request.as_bytes()).await.unwrap();
+    for _ in 0..500 {
+        if kubo.lock().unwrap().seen.iter().any(|c| c == "add waits") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(copies().len(), 1, "the copy Kubo is adding");
+    if disconnect {
+        drop(call);
+    } else {
+        release.add_permits(1);
+        let mut answer = String::new();
+        call.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+    for _ in 0..200 {
+        if copies().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let left = copies();
+    release.add_permits(1);
+    let _ = std::fs::remove_dir_all(&dir);
+    left
+}
+
+#[tokio::test]
+async fn a_checkpoint_call_cut_short_leaves_no_encrypted_copy() {
+    assert_eq!(encrypted_copies_after_a_checkpoint_call("cut-short", true).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_checkpoint_call_that_finishes_leaves_no_encrypted_copy() {
+    assert_eq!(encrypted_copies_after_a_checkpoint_call("finished", false).await, Vec::<String>::new());
 }
 
 #[tokio::test]

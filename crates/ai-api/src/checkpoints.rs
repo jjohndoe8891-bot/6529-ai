@@ -88,15 +88,26 @@ pub async fn add_to_ipfs(
     if let Err(e) = tokio::fs::create_dir_all(scratch).await {
         return Kept::Local(format!("cannot make {}: {e}", scratch.display()));
     }
-    let sealed = scratch.join(format!(".seal-{}", hex(&ai_store::random_bytes(8))));
-    let (plain, out, key) = (cp.path.clone(), sealed.clone(), *file_key);
-    let kept = match tokio::task::spawn_blocking(move || checkpoint_cipher::seal_file(&plain, &out, &key)).await {
-        Ok(Ok(len)) => add_sealed(ipfs, &sealed, len, requested_by).await,
-        Ok(Err(e)) => Kept::Local(format!("encrypting it failed: {e}")),
+    let sealed = Scratch(scratch.join(format!(".seal-{}", hex(&ai_store::random_bytes(8)))));
+    let (plain, key) = (cp.path.clone(), *file_key);
+    // The file goes with the thread that writes it, so a call dropped while
+    // it writes removes it once written.
+    let sealing = tokio::task::spawn_blocking(move || (checkpoint_cipher::seal_file(&plain, &sealed.0, &key), sealed));
+    match sealing.await {
+        Ok((Ok(len), sealed)) => add_sealed(ipfs, &sealed.0, len, requested_by).await,
+        Ok((Err(e), _)) => Kept::Local(format!("encrypting it failed: {e}")),
         Err(e) => Kept::Local(format!("encrypting it failed: {e}")),
-    };
-    let _ = tokio::fs::remove_file(&sealed).await;
-    kept
+    }
+}
+
+/// A file removed when this goes: at the end of the call that made it, or
+/// when that call is dropped, as when its client disconnects.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 async fn add_sealed(ipfs: &IpfsOffer, sealed: &Path, len: u64, requested_by: &str) -> Kept {
