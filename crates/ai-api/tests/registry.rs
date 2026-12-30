@@ -758,6 +758,60 @@ async fn a_kept_manifest_must_agree_with_the_entry_that_names_it_now() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn finish_download(stop: bool) {
+    let f = Fixture::new();
+    let k = Arc::new(Mutex::new(KuboState { blocks: f.blocks.clone(), ..KuboState::default() }));
+    let ipfs = ipfs_offer(kubo(k.clone()).await, 10_000_000);
+    let env = setup(if stop { "stop" } else { "finish" }, IndexRef::Cid(f.index_cid), vec![]).await;
+    env.offers.set_ipfs(Some(ipfs.clone()));
+    assert_eq!(env.get("/ai/v1/registry/chat").await.0, 200);
+    let gate = Arc::new(Semaphore::new(0));
+    k.lock().unwrap().gate = Some(("cat".into(), gate.clone()));
+    let registry = env.registry.clone();
+    let offer = ipfs.clone();
+    let task = tokio::spawn(async move { registry.fetch("chat", Some(offer), &|_| {}).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while k.lock().unwrap().held == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(env.get("/ai/v1/registry/chat").await.1["fetch"]["via"], "kubo");
+    assert_eq!(env.registry.collect_garbage(&ipfs).await, Ok(false));
+    if stop {
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        gate.add_permits(1);
+    } else {
+        gate.add_permits(1);
+        task.await.unwrap().unwrap();
+    }
+    let v = env.get("/ai/v1/registry/chat").await.1;
+    assert_ne!(v["fetch"]["state"], "fetching");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !k.lock().unwrap().seen.iter().any(|q| q.starts_with("repo/gc?")) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The collection dropped what no pin held; a peer still has it.
+    k.lock().unwrap().blocks.extend(f.blocks.clone());
+    let v = env.fetch("chat").await;
+    assert_eq!(v["fetch"]["state"], "fetched", "{v}");
+}
+
+#[tokio::test]
+async fn stopped_download_releases_collection_and_allows_retry() {
+    finish_download(true).await;
+}
+
+#[tokio::test]
+async fn completed_download_releases_collection_and_allows_retry() {
+    finish_download(false).await;
+}
+
 #[tokio::test]
 async fn through_kubo_a_fetch_resumes_and_pins_each_file() {
     let f = Fixture::new();

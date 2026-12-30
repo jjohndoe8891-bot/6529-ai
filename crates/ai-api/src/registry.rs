@@ -877,6 +877,8 @@ impl Registry {
         self.set_status(name, |s| {
             *s = FetchStatus { detail: Some("reading the manifest".into()), ..FetchStatus::starting(0) }
         });
+        // Dropped before `_one`, so it never marks the next fetch.
+        let mut under_way = UnderWay { registry: self, name, client: client.clone(), ended: false };
         let result = self.fetch_files(name, ipfs.clone(), progress).await;
         match &result {
             Ok(_) => {
@@ -926,6 +928,7 @@ impl Registry {
                 });
             }
         }
+        under_way.ended = true;
         if let Some(client) = &client {
             self.collector.collect_pending(client, &self.adding, &self.status).await;
         }
@@ -1410,6 +1413,32 @@ impl Registry {
             }
         }
         Ok(out)
+    }
+}
+
+/// A fetch under way. Stopping to serve a model aborts its fetch: the
+/// status then says so, and a collection that waited for it runs.
+struct UnderWay<'a> {
+    registry: &'a Registry,
+    name: &'a str,
+    client: Option<KuboClient>,
+    ended: bool,
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        self.registry.set_status(self.name, |s| {
+            s.state = FetchState::Failed;
+            s.file = None;
+            s.detail = Some("the fetch was stopped; the next one resumes from where it got".into());
+        });
+        let (Some(client), Ok(rt)) = (self.client.take(), tokio::runtime::Handle::try_current()) else { return };
+        let r = self.registry;
+        let (collector, adding, status) = (r.collector.clone(), r.adding.clone(), r.status.clone());
+        rt.spawn(async move { collector.collect_pending(&client, &adding, &status).await });
     }
 }
 
