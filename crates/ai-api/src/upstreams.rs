@@ -596,8 +596,15 @@ impl Upstreams {
         if read(&self.entries).iter().any(|e| e.saved.id == id) {
             return Err(UpstreamError::Invalid(format!("{name} was added meanwhile; read the list again")));
         }
-        save_key(&dir, &id, &key).map_err(UpstreamError::Save)?;
         let mut next: Vec<Saved> = read(&self.entries).iter().map(|e| e.saved.clone()).collect();
+        if next.is_empty() {
+            // A stop after the first key must leave a list, or the next
+            // start takes the key for the rest of a lost list.
+            let path = dir.join(FILE);
+            ai_keys::files::write_private_new(&path, b"[]\n")
+                .map_err(|e| UpstreamError::Save(format!("cannot write {}: {e}; nothing changed", path.display())))?;
+        }
+        save_key(&dir, &id, &key).map_err(UpstreamError::Save)?;
         next.push(saved.clone());
         if let Err(e) = save_list(&dir, &next) {
             let _ = std::fs::remove_file(key_path(&dir, &id));
