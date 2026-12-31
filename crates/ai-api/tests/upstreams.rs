@@ -970,3 +970,50 @@ async fn a_daily_read_that_is_refused_or_cut_off() {
     assert_logs_hold_no_key();
     env.stop().await;
 }
+
+/// Adds the first company and copies the data folder as soon as its key
+/// is there: what a stop at that moment leaves. A named pipe in place of
+/// the list's temporary file holds up a save of the list that comes later.
+#[cfg(unix)]
+async fn stopped_after_the_first_key(name: &str) -> PathBuf {
+    let env = setup(name).await;
+    let stopped = temp(&format!("{name}-stopped"));
+    let pipe = env.dir.join(format!(".upstreams.json.{}.tmp", std::process::id()));
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let key = Path::new("keys").join("upstream-acme.key");
+    let copy = async {
+        while !env.dir.join(&key).exists() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        std::fs::create_dir(stopped.join("keys")).unwrap();
+        std::fs::copy(env.dir.join(&key), stopped.join(&key)).unwrap();
+        let _ = std::fs::copy(env.dir.join("upstreams.json"), stopped.join("upstreams.json"));
+        // Reading the pipe lets the held save end, so the service can stop.
+        let _ = tokio::task::spawn_blocking(move || std::fs::read(pipe)).await;
+    };
+    tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(env.add_acme(GOOD), copy) }).await.unwrap();
+    env.stop().await;
+    stopped
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_the_first_add_leaves_the_company_settings_writable() {
+    let dir = stopped_after_the_first_key("first-add").await;
+    let env = start(&dir, fake_company().await, Arc::new(Store::open_in_memory().unwrap())).await;
+    let (s, v) = env.add_acme(GOOD).await;
+    assert_eq!(s, 201, "{v}");
+    env.stop().await;
+}
+
+/// The same stop, with the empty list already on disk.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_left_beside_an_empty_list_does_not_stop_the_next_add() {
+    let dir = stopped_after_the_first_key("empty-list").await;
+    std::fs::write(dir.join("upstreams.json"), "[]\n").unwrap();
+    let env = start(&dir, fake_company().await, Arc::new(Store::open_in_memory().unwrap())).await;
+    let (s, v) = env.add_acme(GOOD).await;
+    assert_eq!(s, 201, "{v}");
+    env.stop().await;
+}
